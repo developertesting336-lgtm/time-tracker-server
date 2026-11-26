@@ -20,6 +20,7 @@ describe('Time Tracker Backend Server', () => {
     expect(res.status).toBe(200)
     expect(res.body.status).toBe('ok')
     expect(res.body.service).toBe('time-tracker-server')
+    expect(res.body.db).toBe('memory')
     expect(typeof res.body.timestamp).toBe('string')
   })
 

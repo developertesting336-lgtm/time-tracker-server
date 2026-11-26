@@ -37,8 +37,22 @@ export function setMemoryFallback(value: boolean): void {
  * Initializes database connection pool and schema.
  */
 export async function initDb(): Promise<void> {
+  const isProd = process.env.NODE_ENV === 'production'
+  const allowMemoryFallback = process.env.ALLOW_MEMORY_FALLBACK === 'true'
   const connectionString =
-    process.env.DATABASE_URL || 'postgresql://postgres:postgres@localhost:5432/timetracker'
+    process.env.DATABASE_URL ||
+    (isProd ? '' : 'postgresql://postgres:postgres@localhost:5432/timetracker')
+
+  if (!connectionString) {
+    if (isProd && !allowMemoryFallback) {
+      throw new Error('[server:db] DATABASE_URL is required when NODE_ENV=production.')
+    }
+    console.warn(
+      '[server:db] DATABASE_URL not set. Falling back to in-memory store; data will not persist.'
+    )
+    useMemoryFallback = true
+    return
+  }
 
   pool = new Pool({
     connectionString,
@@ -106,10 +120,14 @@ export async function initDb(): Promise<void> {
       client.release()
     }
   } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err)
+    if (isProd && !allowMemoryFallback) {
+      throw new Error(
+        `[server:db] Failed to connect or initialize PostgreSQL in production (${msg}). Refusing to start with in-memory fallback.`
+      )
+    }
     console.warn(
-      '[server:db] PostgreSQL unavailable (' +
-        (err instanceof Error ? err.message : String(err)) +
-        '). Falling back to in-memory store for local testing/development.'
+      `[server:db] PostgreSQL unavailable (${msg}). Falling back to in-memory store; data will not persist.`
     )
     useMemoryFallback = true
   }

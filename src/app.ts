@@ -6,6 +6,7 @@ import cors from 'cors'
 import { authRouter } from './routes/authRoutes.js'
 import { syncRouter } from './routes/syncRoutes.js'
 import { entriesRouter } from './routes/entriesRoutes.js'
+import { isUsingMemoryFallback } from './db.js'
 
 export function createApp(): Express {
   const app = express()
@@ -18,6 +19,7 @@ export function createApp(): Express {
     res.json({
       status: 'ok',
       service: 'time-tracker-server',
+      db: isUsingMemoryFallback() ? 'memory' : 'postgres',
       timestamp: new Date().toISOString()
     })
   })
