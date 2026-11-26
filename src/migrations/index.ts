@@ -175,6 +175,38 @@ export const MIGRATIONS: Migration[] = [
         END IF;
       END $$;
     `
+  },
+  {
+    version: 4,
+    name: 'input_buckets_and_rls',
+    sql: `
+      CREATE TABLE IF NOT EXISTS input_buckets (
+        entry_id UUID NOT NULL REFERENCES time_entries(id) ON DELETE CASCADE,
+        bucket_start TIMESTAMPTZ NOT NULL,
+        user_id UUID REFERENCES users(id),
+        key_count INT NOT NULL DEFAULT 0 CHECK (key_count >= 0),
+        click_count INT NOT NULL DEFAULT 0 CHECK (click_count >= 0),
+        mouse_active_seconds INT NOT NULL DEFAULT 0 CHECK (mouse_active_seconds BETWEEN 0 AND 3600),
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        PRIMARY KEY (entry_id, bucket_start)
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_input_buckets_user_id ON input_buckets(user_id);
+      CREATE INDEX IF NOT EXISTS idx_input_buckets_user_bucket_start ON input_buckets(user_id, bucket_start);
+
+      ALTER TABLE input_buckets ENABLE ROW LEVEL SECURITY;
+
+      DO $$
+      BEGIN
+        IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon') THEN
+          REVOKE ALL ON input_buckets FROM anon;
+        END IF;
+        IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticated') THEN
+          REVOKE ALL ON input_buckets FROM authenticated;
+        END IF;
+      END $$;
+    `
   }
 ]
 
