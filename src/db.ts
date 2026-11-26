@@ -602,3 +602,142 @@ export async function getAllProjects(): Promise<Array<{ id: string; name: string
   const res = await pool.query('SELECT id, name FROM projects ORDER BY name ASC')
   return res.rows
 }
+
+export type PublicUserRecord = Omit<UserRecord, 'password_hash'>
+
+export async function createUser(input: {
+  email: string
+  name: string
+  passwordHash: string
+  role: 'admin' | 'manager' | 'employee'
+  mustChangePassword?: boolean
+}): Promise<PublicUserRecord> {
+  if (!pool) throw new Error('PostgreSQL is required for user management')
+  const normalizedEmail = input.email.trim().toLowerCase()
+  const res = await pool.query<PublicUserRecord>(
+    `INSERT INTO users (email, name, password_hash, role, must_change_password)
+     VALUES ($1, $2, $3, $4, $5)
+     RETURNING id, email, name, role, is_active, must_change_password, failed_login_count, locked_until, created_at, updated_at`,
+    [normalizedEmail, input.name.trim(), input.passwordHash, input.role, input.mustChangePassword ?? false]
+  )
+  return res.rows[0]
+}
+
+export async function listUsers(): Promise<PublicUserRecord[]> {
+  if (!pool) throw new Error('PostgreSQL is required for user management')
+  const res = await pool.query<PublicUserRecord>(
+    `SELECT id, email, name, role, is_active, must_change_password, failed_login_count, locked_until, created_at, updated_at
+     FROM users ORDER BY created_at DESC`
+  )
+  return res.rows
+}
+
+export async function updateUser(
+  userId: string,
+  updates: { name?: string; role?: 'admin' | 'manager' | 'employee'; is_active?: boolean }
+): Promise<PublicUserRecord | null> {
+  if (!pool) throw new Error('PostgreSQL is required for user management')
+  const client = await pool.connect()
+  try {
+    await client.query('BEGIN')
+    const res = await client.query<PublicUserRecord>(
+      `UPDATE users
+       SET name = COALESCE($2, name),
+           role = COALESCE($3, role),
+           is_active = COALESCE($4, is_active),
+           updated_at = NOW()
+       WHERE id = $1
+       RETURNING id, email, name, role, is_active, must_change_password, failed_login_count, locked_until, created_at, updated_at`,
+      [userId, updates.name?.trim() ?? null, updates.role ?? null, updates.is_active ?? null]
+    )
+    if (!res.rows[0]) {
+      await client.query('ROLLBACK')
+      return null
+    }
+    if (updates.is_active === false) {
+      await client.query(
+        `UPDATE refresh_tokens SET revoked_at = COALESCE(revoked_at, NOW()) WHERE user_id = $1`,
+        [userId]
+      )
+    }
+    await client.query('COMMIT')
+    return res.rows[0]
+  } catch (err) {
+    try {
+      await client.query('ROLLBACK')
+    } catch {
+      // ignore
+    }
+    throw err
+  } finally {
+    client.release()
+  }
+}
+
+export async function resetUserPassword(userId: string, newPasswordHash: string): Promise<boolean> {
+  if (!pool) throw new Error('PostgreSQL is required for user management')
+  const client = await pool.connect()
+  try {
+    await client.query('BEGIN')
+    const res = await client.query(
+      `UPDATE users
+       SET password_hash = $2,
+           must_change_password = true,
+           failed_login_count = 0,
+           locked_until = NULL,
+           updated_at = NOW()
+       WHERE id = $1`,
+      [userId, newPasswordHash]
+    )
+    if (res.rowCount === 0) {
+      await client.query('ROLLBACK')
+      return false
+    }
+    await client.query(
+      `UPDATE refresh_tokens SET revoked_at = COALESCE(revoked_at, NOW()) WHERE user_id = $1`,
+      [userId]
+    )
+    await client.query('COMMIT')
+    return true
+  } catch (err) {
+    try {
+      await client.query('ROLLBACK')
+    } catch {
+      // ignore
+    }
+    throw err
+  } finally {
+    client.release()
+  }
+}
+
+export async function revokeDevice(deviceId: string): Promise<boolean> {
+  if (!pool) throw new Error('PostgreSQL is required for device revocation')
+  const client = await pool.connect()
+  try {
+    await client.query('BEGIN')
+    const res = await client.query(
+      `UPDATE devices SET revoked_at = COALESCE(revoked_at, NOW()) WHERE id = $1`,
+      [deviceId]
+    )
+    if (res.rowCount === 0) {
+      await client.query('ROLLBACK')
+      return false
+    }
+    await client.query(
+      `UPDATE refresh_tokens SET revoked_at = COALESCE(revoked_at, NOW()) WHERE device_id = $1`,
+      [deviceId]
+    )
+    await client.query('COMMIT')
+    return true
+  } catch (err) {
+    try {
+      await client.query('ROLLBACK')
+    } catch {
+      // ignore
+    }
+    throw err
+  } finally {
+    client.release()
+  }
+}

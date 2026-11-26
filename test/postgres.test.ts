@@ -9,6 +9,7 @@ import crypto from 'crypto'
 import request from 'supertest'
 import { createApp } from '../src/app.js'
 import { hashPassword } from '../src/services/authService.js'
+import { seedDevUsers } from '../scripts/seed-dev.js'
 import {
   initDb,
   getPool,
@@ -474,5 +475,81 @@ describe('PostgreSQL Migrations (real Postgres)', () => {
     const adminIds = adminEntries.body.entries.map((e: any) => e.id)
     expect(adminIds).toContain(empEntryId)
     expect(adminIds).toContain(adminEntryId)
+  }, 30_000)
+
+  it('enforces admin-only user/device endpoints, self-protection, and idempotent dev seed', async () => {
+    const app = createApp()
+    const pool = getPool()!
+    const seedPw = 'Seed-Test-Password-12345!'
+
+    // Seed refuses in production
+    const prevEnv = process.env.NODE_ENV
+    process.env.NODE_ENV = 'production'
+    await expect(seedDevUsers(seedPw)).rejects.toThrow('NODE_ENV=production')
+    process.env.NODE_ENV = prevEnv
+
+    // Seed is idempotent
+    await seedDevUsers(seedPw)
+    await seedDevUsers(seedPw)
+    const seededCount = await pool.query<{ count: string }>(
+      "SELECT COUNT(*) as count FROM users WHERE email IN ('admin@test.local', 'manager@test.local', 'employee@test.local')"
+    )
+    expect(Number(seededCount.rows[0].count)).toBe(3)
+
+    const empLogin = await request(app).post('/api/auth/login').send({
+      email: 'employee@test.local',
+      password: seedPw,
+      device: { name: 'SeedEmpPC' }
+    })
+    const adminLogin = await request(app).post('/api/auth/login').send({
+      email: 'admin@test.local',
+      password: seedPw,
+      device: { name: 'SeedAdminPC' }
+    })
+    expect(empLogin.status).toBe(200)
+    expect(adminLogin.status).toBe(200)
+
+    // Employee gets 403 on /api/users
+    const empUsersRes = await request(app)
+      .get('/api/users')
+      .set('Authorization', `Bearer ${empLogin.body.access_token}`)
+    expect(empUsersRes.status).toBe(403)
+
+    // Admin cannot demote or deactivate self
+    const selfDemote = await request(app)
+      .patch(`/api/users/${adminLogin.body.user.id}`)
+      .set('Authorization', `Bearer ${adminLogin.body.access_token}`)
+      .send({ role: 'employee' })
+    expect(selfDemote.status).toBe(400)
+
+    const selfDeactivate = await request(app)
+      .patch(`/api/users/${adminLogin.body.user.id}`)
+      .set('Authorization', `Bearer ${adminLogin.body.access_token}`)
+      .send({ is_active: false })
+    expect(selfDeactivate.status).toBe(400)
+
+    // Admin creates a new user (sets must_change_password=true)
+    const createdRes = await request(app)
+      .post('/api/users')
+      .set('Authorization', `Bearer ${adminLogin.body.access_token}`)
+      .send({
+        email: 'newbie@test.local',
+        name: 'Newbie',
+        role: 'employee',
+        temporary_password: 'Temp-Password-12345!'
+      })
+    expect(createdRes.status).toBe(201)
+    expect(createdRes.body.user.must_change_password).toBe(true)
+
+    // Admin revokes employee device -> employee access token immediately returns 401
+    const revokeRes = await request(app)
+      .post(`/api/devices/${empLogin.body.device_id}/revoke`)
+      .set('Authorization', `Bearer ${adminLogin.body.access_token}`)
+    expect(revokeRes.status).toBe(200)
+
+    const afterRevoke = await request(app)
+      .get('/api/auth/me')
+      .set('Authorization', `Bearer ${empLogin.body.access_token}`)
+    expect(afterRevoke.status).toBe(401)
   }, 30_000)
 })

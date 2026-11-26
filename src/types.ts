@@ -77,6 +77,25 @@ export const ChangePasswordSchema = z.object({
   new_password: z.string().min(12, 'new_password must be at least 12 characters')
 })
 
+export const CreateUserSchema = z.object({
+  email: z.string().email('Valid email is required'),
+  name: z.string().min(1, 'name is required'),
+  role: UserRoleSchema,
+  temporary_password: z.string().min(12, 'temporary_password must be at least 12 characters')
+})
+
+export const UpdateUserSchema = z.object({
+  name: z.string().min(1, 'name cannot be empty').optional(),
+  role: UserRoleSchema.optional(),
+  is_active: z.boolean().optional()
+})
+
+export const ResetPasswordSchema = z.object({
+  temporary_password: z.string().min(12, 'temporary_password must be at least 12 characters')
+})
+
+export const UuidSchema = z.string().uuid('Invalid UUID')
+
 export interface UserRecord {
   id: string
   email: string
