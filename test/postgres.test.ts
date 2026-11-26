@@ -23,7 +23,9 @@ const ALLOWED_TABLES = new Set([
   'devices',
   'projects',
   'time_entries',
-  'activity_segments'
+  'activity_segments',
+  'users',
+  'refresh_tokens'
 ])
 
 function stripQuotesAndTrim(val: string): string {
@@ -111,9 +113,19 @@ describe('PostgreSQL Migrations (real Postgres)', () => {
     const migRes1 = await pool.query<{ version: number; name: string; applied_at: Date }>(
       'SELECT version, name, applied_at FROM schema_migrations ORDER BY version ASC'
     )
-    expect(migRes1.rows).toHaveLength(1)
-    expect(migRes1.rows[0].version).toBe(1)
+    expect(migRes1.rows.map((r) => r.version)).toEqual([1, 2])
     expect(migRes1.rows[0].name).toBe('initial_schema')
+    expect(migRes1.rows[1].name).toBe('auth_roles_and_rls')
+
+    const rlsRes = await pool.query<{ relname: string; relrowsecurity: boolean }>(
+      `SELECT relname, relrowsecurity FROM pg_class
+       WHERE relnamespace = 'public'::regnamespace AND relkind = 'r'
+       ORDER BY relname ASC`
+    )
+    const rlsMap = new Map(rlsRes.rows.map((r) => [r.relname, r.relrowsecurity]))
+    for (const tbl of ALLOWED_TABLES) {
+      expect(rlsMap.get(tbl)).toBe(true)
+    }
 
     const projRes1 = await pool.query<{ count: string }>('SELECT COUNT(*) as count FROM projects')
     expect(Number(projRes1.rows[0].count)).toBe(3)
@@ -127,8 +139,9 @@ describe('PostgreSQL Migrations (real Postgres)', () => {
     const migRes2 = await pool2.query<{ version: number; name: string; applied_at: Date }>(
       'SELECT version, name, applied_at FROM schema_migrations ORDER BY version ASC'
     )
-    expect(migRes2.rows).toHaveLength(1)
+    expect(migRes2.rows).toHaveLength(2)
     expect(migRes2.rows[0].applied_at.getTime()).toBe(migRes1.rows[0].applied_at.getTime())
+    expect(migRes2.rows[1].applied_at.getTime()).toBe(migRes1.rows[1].applied_at.getTime())
 
     const projRes2 = await pool2.query<{ count: string }>('SELECT COUNT(*) as count FROM projects')
     expect(Number(projRes2.rows[0].count)).toBe(3)
