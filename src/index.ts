@@ -4,12 +4,14 @@
 import dotenv from 'dotenv'
 import { createApp } from './app.js'
 import { initDb } from './db.js'
+import { validateAuthConfig } from './config.js'
 
 dotenv.config()
 
 const PORT = process.env.PORT ? parseInt(process.env.PORT, 10) : 3000
 
 async function startServer(): Promise<void> {
+  validateAuthConfig()
   await initDb()
 
   const app = createApp()

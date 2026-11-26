@@ -6,6 +6,9 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import dotenv from 'dotenv'
 import pg from 'pg'
 import crypto from 'crypto'
+import request from 'supertest'
+import { createApp } from '../src/app.js'
+import { hashPassword } from '../src/services/authService.js'
 import {
   initDb,
   getPool,
@@ -95,6 +98,7 @@ describe('PostgreSQL Migrations (real Postgres)', () => {
     await wipeSchemaSafely(testDbUrl)
     process.env.DATABASE_URL = testDbUrl
     process.env.NODE_ENV = 'test'
+    process.env.JWT_SECRET = 'test-only-jwt-secret-at-least-32-chars-long-123456'
     setMemoryFallback(false)
   })
 
@@ -260,4 +264,125 @@ describe('PostgreSQL Migrations (real Postgres)', () => {
     )
     expect(Number(row1.rows[0].duration_ms)).toBe(600_000)
   }, 20_000)
+
+  it('handles login, identical 401 responses, lockout after 5 failures, inactive user, refresh rotation & reuse detection, immediate revocation, and legacy gating', async () => {
+    const app = createApp()
+    const pool = getPool()!
+    const password = 'Valid-Test-Password-1234!'
+    const pwHash = await hashPassword(password)
+
+    const userRes = await pool.query<{ id: string }>(
+      `INSERT INTO users (email, name, password_hash, role, must_change_password)
+       VALUES ($1, $2, $3, $4, $5) RETURNING id`,
+      ['worker@test.local', 'Worker One', pwHash, 'employee', true]
+    )
+    const userId = userRes.rows[0].id
+
+    // 1. Unknown email vs wrong password -> identical 401 body
+    const unknownRes = await request(app).post('/api/auth/login').send({
+      email: 'nobody@test.local',
+      password: 'WrongPassword123',
+      device: { name: 'Laptop' }
+    })
+    const wrongPwRes = await request(app).post('/api/auth/login').send({
+      email: 'worker@test.local',
+      password: 'WrongPassword123',
+      device: { name: 'Laptop' }
+    })
+    expect(unknownRes.status).toBe(401)
+    expect(wrongPwRes.status).toBe(401)
+    expect(unknownRes.body).toEqual(wrongPwRes.body)
+
+    // 2. Successful login
+    const loginRes = await request(app).post('/api/auth/login').send({
+      email: 'WORKER@TEST.LOCAL',
+      password,
+      device: { name: 'Laptop', platform: 'win32', hostname: 'ws-1' }
+    })
+    expect(loginRes.status).toBe(200)
+    expect(loginRes.body.user.email).toBe('worker@test.local')
+    expect(loginRes.body.user.must_change_password).toBe(true)
+    expect(typeof loginRes.body.access_token).toBe('string')
+    expect(typeof loginRes.body.refresh_token).toBe('string')
+    const deviceId = loginRes.body.device_id as string
+
+    // /api/auth/me works with access token
+    const meRes = await request(app)
+      .get('/api/auth/me')
+      .set('Authorization', `Bearer ${loginRes.body.access_token}`)
+    expect(meRes.status).toBe(200)
+    expect(meRes.body.user.id).toBe(userId)
+
+    // 3. Refresh rotation & reuse detection
+    const refresh1 = await request(app).post('/api/auth/refresh').send({
+      refresh_token: loginRes.body.refresh_token
+    })
+    expect(refresh1.status).toBe(200)
+    expect(refresh1.body.refresh_token).not.toBe(loginRes.body.refresh_token)
+
+    // Reuse old refresh token -> 401 and revokes all tokens on that device
+    const reuseRes = await request(app).post('/api/auth/refresh').send({
+      refresh_token: loginRes.body.refresh_token
+    })
+    expect(reuseRes.status).toBe(401)
+
+    const afterReuseRes = await request(app).post('/api/auth/refresh').send({
+      refresh_token: refresh1.body.refresh_token
+    })
+    expect(afterReuseRes.status).toBe(401)
+
+    // 4. Revoked device gets 401 immediately even on unexpired access token
+    await pool.query('UPDATE devices SET revoked_at = NOW() WHERE id = $1', [deviceId])
+    const revokedDevMe = await request(app)
+      .get('/api/auth/me')
+      .set('Authorization', `Bearer ${refresh1.body.access_token}`)
+    expect(revokedDevMe.status).toBe(401)
+
+    // Un-revoke device, then deactivate user -> 401 immediately on unexpired access token
+    await pool.query('UPDATE devices SET revoked_at = NULL WHERE id = $1', [deviceId])
+    await pool.query('UPDATE users SET is_active = false WHERE id = $1', [userId])
+    const inactiveMe = await request(app)
+      .get('/api/auth/me')
+      .set('Authorization', `Bearer ${refresh1.body.access_token}`)
+    expect(inactiveMe.status).toBe(401)
+
+    // Inactive user cannot log in
+    const inactiveLogin = await request(app).post('/api/auth/login').send({
+      email: 'worker@test.local',
+      password,
+      device: { name: 'Laptop' }
+    })
+    expect(inactiveLogin.status).toBe(401)
+
+    // 5. Lockout after 5 consecutive failures
+    await pool.query('UPDATE users SET is_active = true, failed_login_count = 0, locked_until = NULL WHERE id = $1', [userId])
+    for (let i = 0; i < 5; i++) {
+      const failRes = await request(app).post('/api/auth/login').send({
+        email: 'worker@test.local',
+        password: 'WrongPassword123',
+        device: { name: 'Laptop' }
+      })
+      expect(failRes.status).toBe(401)
+    }
+    const lockedRes = await request(app).post('/api/auth/login').send({
+      email: 'worker@test.local',
+      password,
+      device: { name: 'Laptop' }
+    })
+    expect(lockedRes.status).toBe(401)
+
+    // 6. Legacy device auth gated by ALLOW_LEGACY_DEVICE_AUTH
+    process.env.ALLOW_LEGACY_DEVICE_AUTH = 'false'
+    const legacyDisabled = await request(app)
+      .post('/api/auth/register-device')
+      .send({ device_name: 'Legacy' })
+    expect(legacyDisabled.status).toBe(403)
+
+    process.env.ALLOW_LEGACY_DEVICE_AUTH = 'true'
+    const legacyEnabled = await request(app)
+      .post('/api/auth/register-device')
+      .send({ device_name: 'Legacy' })
+    expect(legacyEnabled.status).toBe(201)
+    delete process.env.ALLOW_LEGACY_DEVICE_AUTH
+  }, 30_000)
 })

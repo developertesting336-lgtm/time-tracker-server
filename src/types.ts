@@ -50,12 +50,66 @@ export const SyncPushSchema = z.object({
 
 export type SyncPushInput = z.infer<typeof SyncPushSchema>
 
+export type UserRole = 'admin' | 'manager' | 'employee'
+
+export const UserRoleSchema = z.enum(['admin', 'manager', 'employee'])
+
+export const LoginSchema = z.object({
+  email: z.string().email('Valid email is required'),
+  password: z.string().min(1, 'Password is required'),
+  device: z.object({
+    name: z.string().min(1, 'device.name is required'),
+    platform: z.string().optional(),
+    hostname: z.string().optional()
+  })
+})
+
+export const RefreshSchema = z.object({
+  refresh_token: z.string().min(1, 'refresh_token is required')
+})
+
+export const LogoutSchema = z.object({
+  refresh_token: z.string().min(1).optional()
+})
+
+export const ChangePasswordSchema = z.object({
+  current_password: z.string().min(1, 'current_password is required'),
+  new_password: z.string().min(12, 'new_password must be at least 12 characters')
+})
+
+export interface UserRecord {
+  id: string
+  email: string
+  name: string
+  password_hash: string
+  role: UserRole
+  is_active: boolean
+  must_change_password: boolean
+  failed_login_count: number
+  locked_until: Date | null
+  created_at: Date
+  updated_at: Date
+}
+
+export interface RefreshTokenRecord {
+  id: string
+  user_id: string
+  device_id: string
+  token_hash: string
+  expires_at: Date
+  revoked_at: Date | null
+  replaced_by: string | null
+  created_at: Date
+}
+
 export interface DeviceRecord {
   id: string
+  user_id: string | null
   device_name: string
   platform: string | null
   hostname: string | null
   token_hash: string
+  revoked_at: Date | null
   created_at: Date
   last_seen_at: Date | null
 }

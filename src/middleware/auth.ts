@@ -1,16 +1,33 @@
 // server/src/middleware/auth.ts
-// Bearer token authentication middleware for devices.
+// JWT + legacy device Bearer token authentication and role authorization middleware.
 
 import { Request, Response, NextFunction } from 'express'
-import crypto from 'crypto'
-import { getDeviceByTokenHash, touchDevice } from '../db.js'
-import { DeviceRecord } from '../types.js'
+import {
+  getDeviceById,
+  getDeviceByTokenHash,
+  getUserById,
+  isUsingMemoryFallback,
+  touchDevice
+} from '../db.js'
+import { isLegacyDeviceAuthEnabled } from '../config.js'
+import { hashToken, verifyAccessToken } from '../services/authService.js'
+import type { DeviceRecord, UserRole } from '../types.js'
 
-export interface AuthenticatedRequest extends Request {
-  device?: DeviceRecord
+export interface AuthenticatedUser {
+  id: string
+  email: string
+  name: string
+  role: UserRole
+  must_change_password: boolean
 }
 
-export async function requireDeviceAuth(
+export interface AuthenticatedRequest extends Request {
+  user?: AuthenticatedUser
+  device?: DeviceRecord
+  authType?: 'jwt' | 'legacy_device'
+}
+
+export async function requireAuth(
   req: AuthenticatedRequest,
   res: Response,
   next: NextFunction
@@ -28,20 +45,85 @@ export async function requireDeviceAuth(
   }
 
   try {
-    const tokenHash = crypto.createHash('sha256').update(rawToken).digest('hex')
-    const device = await getDeviceByTokenHash(tokenHash)
+    // 1. Try user JWT authentication (Postgres-backed)
+    if (!isUsingMemoryFallback()) {
+      const claims = verifyAccessToken(rawToken)
+      if (claims) {
+        const [user, device] = await Promise.all([
+          getUserById(claims.sub),
+          getDeviceById(claims.did)
+        ])
 
-    if (!device) {
-      res.status(401).json({ error: 'Invalid or revoked device token' })
+        if (!user || !user.is_active || !device || device.revoked_at !== null || device.user_id !== user.id) {
+          res.status(401).json({ error: 'Invalid or revoked session' })
+          return
+        }
+
+        touchDevice(device.id).catch(() => {})
+        req.user = {
+          id: user.id,
+          email: user.email,
+          name: user.name,
+          role: user.role,
+          must_change_password: user.must_change_password
+        }
+        req.device = device
+        req.authType = 'jwt'
+        next()
+        return
+      }
+    }
+
+    // 2. Fallback to legacy device Bearer token only when enabled
+    if (isLegacyDeviceAuthEnabled()) {
+      const tokenHash = hashToken(rawToken)
+      const device = await getDeviceByTokenHash(tokenHash)
+
+      if (!device || device.revoked_at !== null) {
+        res.status(401).json({ error: 'Invalid or revoked device token' })
+        return
+      }
+
+      if (device.user_id && !isUsingMemoryFallback()) {
+        const user = await getUserById(device.user_id)
+        if (!user || !user.is_active) {
+          res.status(401).json({ error: 'Invalid or revoked device token' })
+          return
+        }
+        req.user = {
+          id: user.id,
+          email: user.email,
+          name: user.name,
+          role: user.role,
+          must_change_password: user.must_change_password
+        }
+      }
+
+      touchDevice(device.id).catch(() => {})
+      req.device = device
+      req.authType = 'legacy_device'
+      next()
       return
     }
 
-    // Update last seen asynchronously
-    touchDevice(device.id).catch(() => {})
-
-    req.device = device
-    next()
-  } catch (err) {
+    res.status(401).json({ error: 'Invalid or expired token' })
+  } catch {
     res.status(500).json({ error: 'Authentication internal error' })
   }
 }
+
+export function requireRole(...roles: UserRole[]) {
+  return (req: AuthenticatedRequest, res: Response, next: NextFunction): void => {
+    if (!req.user) {
+      res.status(401).json({ error: 'User authentication required' })
+      return
+    }
+    if (!roles.includes(req.user.role)) {
+      res.status(403).json({ error: 'Forbidden: insufficient role' })
+      return
+    }
+    next()
+  }
+}
+
+export const requireDeviceAuth = requireAuth

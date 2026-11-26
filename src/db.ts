@@ -3,7 +3,7 @@
 
 import pg from 'pg'
 import crypto from 'crypto'
-import { DeviceRecord, TimeEntryWire } from './types.js'
+import { DeviceRecord, RefreshTokenRecord, TimeEntryWire, UserRecord } from './types.js'
 import { runMigrations } from './migrations/index.js'
 
 const { Pool } = pg
@@ -93,10 +93,12 @@ export async function createDevice(device: {
   if (useMemoryFallback || !pool) {
     const record: DeviceRecord = {
       id,
+      user_id: null,
       device_name: device.device_name,
       platform: device.platform || null,
       hostname: device.hostname || null,
       token_hash: device.token_hash,
+      revoked_at: null,
       created_at: new Date(),
       last_seen_at: new Date()
     }
@@ -107,7 +109,7 @@ export async function createDevice(device: {
   const res = await pool.query<DeviceRecord>(
     `INSERT INTO devices (id, device_name, platform, hostname, token_hash, created_at, last_seen_at)
      VALUES ($1, $2, $3, $4, $5, NOW(), NOW())
-     RETURNING id, device_name, platform, hostname, token_hash, created_at, last_seen_at`,
+     RETURNING id, user_id, device_name, platform, hostname, token_hash, revoked_at, created_at, last_seen_at`,
     [id, device.device_name, device.platform || null, device.hostname || null, device.token_hash]
   )
   return res.rows[0]
@@ -123,11 +125,252 @@ export async function getDeviceByTokenHash(tokenHash: string): Promise<DeviceRec
   }
 
   const res = await pool.query<DeviceRecord>(
-    `SELECT id, device_name, platform, hostname, token_hash, created_at, last_seen_at
+    `SELECT id, user_id, device_name, platform, hostname, token_hash, revoked_at, created_at, last_seen_at
      FROM devices WHERE token_hash = $1`,
     [tokenHash]
   )
   return res.rows[0] || null
+}
+
+export async function getDeviceById(deviceId: string): Promise<DeviceRecord | null> {
+  if (useMemoryFallback || !pool) {
+    for (const rec of memDevices.values()) {
+      if (rec.id === deviceId) return rec
+    }
+    return null
+  }
+
+  const res = await pool.query<DeviceRecord>(
+    `SELECT id, user_id, device_name, platform, hostname, token_hash, revoked_at, created_at, last_seen_at
+     FROM devices WHERE id = $1`,
+    [deviceId]
+  )
+  return res.rows[0] || null
+}
+
+export async function findOrCreateUserDevice(
+  userId: string,
+  device: { name: string; platform?: string; hostname?: string }
+): Promise<DeviceRecord> {
+  if (!pool) {
+    throw new Error('PostgreSQL is required for user device binding')
+  }
+
+  const existing = await pool.query<DeviceRecord>(
+    `SELECT id, user_id, device_name, platform, hostname, token_hash, revoked_at, created_at, last_seen_at
+     FROM devices
+     WHERE user_id = $1
+       AND device_name = $2
+       AND COALESCE(hostname, '') = COALESCE($3, '')
+       AND revoked_at IS NULL
+     ORDER BY created_at DESC
+     LIMIT 1`,
+    [userId, device.name, device.hostname || null]
+  )
+  if (existing.rows[0]) {
+    await touchDevice(existing.rows[0].id)
+    return existing.rows[0]
+  }
+
+  const id = crypto.randomUUID()
+  const tokenHash = crypto
+    .createHash('sha256')
+    .update(crypto.randomBytes(32).toString('hex'))
+    .digest('hex')
+
+  const inserted = await pool.query<DeviceRecord>(
+    `INSERT INTO devices (id, user_id, device_name, platform, hostname, token_hash, created_at, last_seen_at)
+     VALUES ($1, $2, $3, $4, $5, $6, NOW(), NOW())
+     RETURNING id, user_id, device_name, platform, hostname, token_hash, revoked_at, created_at, last_seen_at`,
+    [id, userId, device.name, device.platform || null, device.hostname || null, tokenHash]
+  )
+  return inserted.rows[0]
+}
+
+export async function getUserByEmail(email: string): Promise<UserRecord | null> {
+  if (!pool) return null
+  const res = await pool.query<UserRecord>(
+    `SELECT id, email, name, password_hash, role, is_active, must_change_password,
+            failed_login_count, locked_until, created_at, updated_at
+     FROM users WHERE lower(email) = lower($1) LIMIT 1`,
+    [email]
+  )
+  return res.rows[0] || null
+}
+
+export async function getUserById(userId: string): Promise<UserRecord | null> {
+  if (!pool) return null
+  const res = await pool.query<UserRecord>(
+    `SELECT id, email, name, password_hash, role, is_active, must_change_password,
+            failed_login_count, locked_until, created_at, updated_at
+     FROM users WHERE id = $1 LIMIT 1`,
+    [userId]
+  )
+  return res.rows[0] || null
+}
+
+export async function recordFailedLogin(
+  userId: string,
+  maxAttempts: number = 5,
+  lockMinutes: number = 15
+): Promise<void> {
+  if (!pool) return
+  await pool.query(
+    `UPDATE users
+     SET failed_login_count = failed_login_count + 1,
+         locked_until = CASE
+           WHEN failed_login_count + 1 >= $2 THEN NOW() + ($3 * INTERVAL '1 minute')
+           ELSE locked_until
+         END,
+         updated_at = NOW()
+     WHERE id = $1`,
+    [userId, maxAttempts, lockMinutes]
+  )
+}
+
+export async function resetLoginFailures(userId: string): Promise<void> {
+  if (!pool) return
+  await pool.query(
+    `UPDATE users
+     SET failed_login_count = 0, locked_until = NULL, updated_at = NOW()
+     WHERE id = $1`,
+    [userId]
+  )
+}
+
+export async function createRefreshToken(input: {
+  userId: string
+  deviceId: string
+  tokenHash: string
+  expiresAt: Date
+}): Promise<RefreshTokenRecord> {
+  if (!pool) {
+    throw new Error('PostgreSQL is required for refresh tokens')
+  }
+  const id = crypto.randomUUID()
+  const res = await pool.query<RefreshTokenRecord>(
+    `INSERT INTO refresh_tokens (id, user_id, device_id, token_hash, expires_at)
+     VALUES ($1, $2, $3, $4, $5)
+     RETURNING id, user_id, device_id, token_hash, expires_at, revoked_at, replaced_by, created_at`,
+    [id, input.userId, input.deviceId, input.tokenHash, input.expiresAt]
+  )
+  return res.rows[0]
+}
+
+export async function getRefreshTokenByHash(tokenHash: string): Promise<RefreshTokenRecord | null> {
+  if (!pool) return null
+  const res = await pool.query<RefreshTokenRecord>(
+    `SELECT id, user_id, device_id, token_hash, expires_at, revoked_at, replaced_by, created_at
+     FROM refresh_tokens WHERE token_hash = $1 LIMIT 1`,
+    [tokenHash]
+  )
+  return res.rows[0] || null
+}
+
+export async function rotateRefreshToken(
+  oldTokenId: string,
+  nextToken: {
+    userId: string
+    deviceId: string
+    tokenHash: string
+    expiresAt: Date
+  }
+): Promise<RefreshTokenRecord | null> {
+  if (!pool) return null
+  const client = await pool.connect()
+  try {
+    await client.query('BEGIN')
+    const newId = crypto.randomUUID()
+    const revoked = await client.query<{ id: string }>(
+      `UPDATE refresh_tokens
+       SET revoked_at = NOW(), replaced_by = $1
+       WHERE id = $2 AND revoked_at IS NULL
+       RETURNING id`,
+      [newId, oldTokenId]
+    )
+    if (revoked.rowCount === 0) {
+      await client.query('ROLLBACK')
+      return null
+    }
+    const inserted = await client.query<RefreshTokenRecord>(
+      `INSERT INTO refresh_tokens (id, user_id, device_id, token_hash, expires_at)
+       VALUES ($1, $2, $3, $4, $5)
+       RETURNING id, user_id, device_id, token_hash, expires_at, revoked_at, replaced_by, created_at`,
+      [newId, nextToken.userId, nextToken.deviceId, nextToken.tokenHash, nextToken.expiresAt]
+    )
+    await client.query('COMMIT')
+    return inserted.rows[0]
+  } catch (err) {
+    try {
+      await client.query('ROLLBACK')
+    } catch {
+      // ignore
+    }
+    throw err
+  } finally {
+    client.release()
+  }
+}
+
+export async function revokeRefreshTokenByHash(tokenHash: string): Promise<void> {
+  if (!pool) return
+  await pool.query(
+    `UPDATE refresh_tokens SET revoked_at = COALESCE(revoked_at, NOW()) WHERE token_hash = $1`,
+    [tokenHash]
+  )
+}
+
+export async function revokeAllDeviceRefreshTokens(deviceId: string): Promise<void> {
+  if (!pool) return
+  await pool.query(
+    `UPDATE refresh_tokens SET revoked_at = COALESCE(revoked_at, NOW()) WHERE device_id = $1`,
+    [deviceId]
+  )
+}
+
+export async function updateUserPasswordAndRevokeOtherTokens(
+  userId: string,
+  newPasswordHash: string,
+  keepRefreshTokenHash?: string
+): Promise<void> {
+  if (!pool) {
+    throw new Error('PostgreSQL is required for password updates')
+  }
+  const client = await pool.connect()
+  try {
+    await client.query('BEGIN')
+    await client.query(
+      `UPDATE users
+       SET password_hash = $1, must_change_password = false, updated_at = NOW()
+       WHERE id = $2`,
+      [newPasswordHash, userId]
+    )
+    if (keepRefreshTokenHash) {
+      await client.query(
+        `UPDATE refresh_tokens
+         SET revoked_at = COALESCE(revoked_at, NOW())
+         WHERE user_id = $1 AND token_hash <> $2`,
+        [userId, keepRefreshTokenHash]
+      )
+    } else {
+      await client.query(
+        `UPDATE refresh_tokens
+         SET revoked_at = COALESCE(revoked_at, NOW())
+         WHERE user_id = $1`,
+        [userId]
+      )
+    }
+    await client.query('COMMIT')
+  } catch (err) {
+    try {
+      await client.query('ROLLBACK')
+    } catch {
+      // ignore
+    }
+    throw err
+  } finally {
+    client.release()
+  }
 }
 
 /**
