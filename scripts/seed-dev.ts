@@ -3,7 +3,7 @@
 
 import dotenv from 'dotenv'
 import { pathToFileURL } from 'url'
-import { getPool, getUserByEmail, initDb, isUsingMemoryFallback } from '../src/db.js'
+import { createUser, getPool, getUserByEmail, initDb, isUsingMemoryFallback } from '../src/db.js'
 import { hashPassword } from '../src/services/authService.js'
 import type { UserRole } from '../src/types.js'
 
@@ -35,12 +35,20 @@ export async function seedDevUsers(seedPassword: string | undefined): Promise<vo
          WHERE id = $4`,
         [u.name, u.role, passwordHash, existing.id]
       )
-    } else {
       await pool.query(
-        `INSERT INTO users (email, name, password_hash, role, must_change_password)
-         VALUES ($1, $2, $3, $4, false)`,
-        [u.email, u.name, passwordHash, u.role]
+        `INSERT INTO projects (id, name, owner_id, is_personal, created_by)
+         VALUES ($1, 'Personal', $2, true, $2)
+         ON CONFLICT (id) DO NOTHING`,
+        [`personal_${existing.id}`, existing.id]
       )
+    } else {
+      await createUser({
+        email: u.email,
+        name: u.name,
+        passwordHash,
+        role: u.role,
+        mustChangePassword: false
+      })
     }
   }
 }

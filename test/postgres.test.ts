@@ -30,7 +30,8 @@ const ALLOWED_TABLES = new Set([
   'time_entries',
   'activity_segments',
   'users',
-  'refresh_tokens'
+  'refresh_tokens',
+  'project_members'
 ])
 
 function stripQuotesAndTrim(val: string): string {
@@ -119,9 +120,10 @@ describe('PostgreSQL Migrations (real Postgres)', () => {
     const migRes1 = await pool.query<{ version: number; name: string; applied_at: Date }>(
       'SELECT version, name, applied_at FROM schema_migrations ORDER BY version ASC'
     )
-    expect(migRes1.rows.map((r) => r.version)).toEqual([1, 2])
+    expect(migRes1.rows.map((r) => r.version)).toEqual([1, 2, 3])
     expect(migRes1.rows[0].name).toBe('initial_schema')
     expect(migRes1.rows[1].name).toBe('auth_roles_and_rls')
+    expect(migRes1.rows[2].name).toBe('projects_members_and_flags')
 
     const rlsRes = await pool.query<{ relname: string; relrowsecurity: boolean }>(
       `SELECT relname, relrowsecurity FROM pg_class
@@ -145,9 +147,10 @@ describe('PostgreSQL Migrations (real Postgres)', () => {
     const migRes2 = await pool2.query<{ version: number; name: string; applied_at: Date }>(
       'SELECT version, name, applied_at FROM schema_migrations ORDER BY version ASC'
     )
-    expect(migRes2.rows).toHaveLength(2)
+    expect(migRes2.rows).toHaveLength(3)
     expect(migRes2.rows[0].applied_at.getTime()).toBe(migRes1.rows[0].applied_at.getTime())
     expect(migRes2.rows[1].applied_at.getTime()).toBe(migRes1.rows[1].applied_at.getTime())
+    expect(migRes2.rows[2].applied_at.getTime()).toBe(migRes1.rows[2].applied_at.getTime())
 
     const projRes2 = await pool2.query<{ count: string }>('SELECT COUNT(*) as count FROM projects')
     expect(Number(projRes2.rows[0].count)).toBe(3)
@@ -717,5 +720,17 @@ describe('PostgreSQL Migrations (real Postgres)', () => {
       { shell: true, env: childEnvBase, encoding: 'utf-8' }
     )
     expect(createAdminDup.status).not.toBe(0)
+
+    // Verify every user created via createUser / seed:dev / create-admin / POST /api/users has a Personal project
+    const personalCheck = await pool.query<{ u_count: string; p_count: string }>(
+      `SELECT
+         COUNT(u.id) AS u_count,
+         COUNT(p.id) AS p_count
+       FROM users u
+       LEFT JOIN projects p ON p.owner_id = u.id AND p.is_personal = true
+       WHERE u.email IN ('admin@test.local', 'manager@test.local', 'employee@test.local', 'newbie@test.local', 'cli-admin@test.local')`
+    )
+    expect(Number(personalCheck.rows[0].u_count)).toBe(5)
+    expect(Number(personalCheck.rows[0].p_count)).toBe(5)
   }, 45_000)
 })

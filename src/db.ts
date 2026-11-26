@@ -616,13 +616,34 @@ export async function createUser(input: {
 }): Promise<PublicUserRecord> {
   if (!pool) throw new Error('PostgreSQL is required for user management')
   const normalizedEmail = input.email.trim().toLowerCase()
-  const res = await pool.query<PublicUserRecord>(
-    `INSERT INTO users (email, name, password_hash, role, must_change_password)
-     VALUES ($1, $2, $3, $4, $5)
-     RETURNING id, email, name, role, is_active, must_change_password, failed_login_count, locked_until, created_at, updated_at`,
-    [normalizedEmail, input.name.trim(), input.passwordHash, input.role, input.mustChangePassword ?? false]
-  )
-  return res.rows[0]
+  const client = await pool.connect()
+  try {
+    await client.query('BEGIN')
+    const res = await client.query<PublicUserRecord>(
+      `INSERT INTO users (email, name, password_hash, role, must_change_password)
+       VALUES ($1, $2, $3, $4, $5)
+       RETURNING id, email, name, role, is_active, must_change_password, failed_login_count, locked_until, created_at, updated_at`,
+      [normalizedEmail, input.name.trim(), input.passwordHash, input.role, input.mustChangePassword ?? false]
+    )
+    const created = res.rows[0]
+    await client.query(
+      `INSERT INTO projects (id, name, owner_id, is_personal, created_by)
+       VALUES ($1, 'Personal', $2, true, $2)
+       ON CONFLICT (id) DO NOTHING`,
+      [`personal_${created.id}`, created.id]
+    )
+    await client.query('COMMIT')
+    return created
+  } catch (err) {
+    try {
+      await client.query('ROLLBACK')
+    } catch {
+      // ignore
+    }
+    throw err
+  } finally {
+    client.release()
+  }
 }
 
 export async function listUsers(): Promise<PublicUserRecord[]> {

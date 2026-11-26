@@ -122,6 +122,59 @@ export const MIGRATIONS: Migration[] = [
         END IF;
       END $$;
     `
+  },
+  {
+    version: 3,
+    name: 'projects_members_and_flags',
+    sql: `
+      ALTER TABLE projects ADD COLUMN IF NOT EXISTS owner_id UUID REFERENCES users(id) ON DELETE CASCADE;
+      ALTER TABLE projects ADD COLUMN IF NOT EXISTS is_personal BOOLEAN NOT NULL DEFAULT false;
+      ALTER TABLE projects ADD COLUMN IF NOT EXISTS archived_at TIMESTAMPTZ;
+      ALTER TABLE projects ADD COLUMN IF NOT EXISTS created_by UUID REFERENCES users(id);
+      ALTER TABLE projects ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_projects_personal_owner ON projects(owner_id) WHERE is_personal;
+
+      CREATE TABLE IF NOT EXISTS project_members (
+        project_id VARCHAR(64) REFERENCES projects(id) ON DELETE CASCADE,
+        user_id UUID REFERENCES users(id) ON DELETE CASCADE,
+        role_in_project TEXT NOT NULL DEFAULT 'member' CHECK (role_in_project IN ('member', 'manager')),
+        added_by UUID,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        PRIMARY KEY (project_id, user_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_project_members_user_id ON project_members(user_id);
+
+      ALTER TABLE time_entries ADD COLUMN IF NOT EXISTS original_project_id TEXT;
+      ALTER TABLE time_entries ADD COLUMN IF NOT EXISTS flag_reason TEXT;
+      DO $$
+      BEGIN
+        IF NOT EXISTS (
+          SELECT 1 FROM pg_constraint WHERE conname = 'time_entries_flag_reason_check'
+        ) THEN
+          ALTER TABLE time_entries ADD CONSTRAINT time_entries_flag_reason_check
+            CHECK (flag_reason IN ('unknown_project', 'not_assigned', 'archived', 'invalid_personal'));
+        END IF;
+      END $$;
+      ALTER TABLE time_entries ADD COLUMN IF NOT EXISTS flagged_at TIMESTAMPTZ;
+      CREATE INDEX IF NOT EXISTS idx_time_entries_flagged_project ON time_entries(project_id) WHERE flag_reason IS NOT NULL;
+
+      INSERT INTO projects (id, name, owner_id, is_personal, created_by)
+      SELECT 'personal_' || u.id::text, 'Personal', u.id, true, u.id
+      FROM users u
+      ON CONFLICT (id) DO NOTHING;
+
+      ALTER TABLE project_members ENABLE ROW LEVEL SECURITY;
+
+      DO $$
+      BEGIN
+        IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon') THEN
+          REVOKE ALL ON project_members FROM anon;
+        END IF;
+        IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticated') THEN
+          REVOKE ALL ON project_members FROM authenticated;
+        END IF;
+      END $$;
+    `
   }
 ]
 
