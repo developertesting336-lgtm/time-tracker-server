@@ -194,6 +194,7 @@ export async function upsertTimeEntries(
     await client.query('BEGIN')
 
     for (const entry of entries) {
+      await client.query('SAVEPOINT sp_entry')
       try {
         if (entry.project_id) {
           await client.query(
@@ -252,8 +253,11 @@ export async function upsertTimeEntries(
           }
         }
 
+        await client.query('RELEASE SAVEPOINT sp_entry')
         accepted_ids.push(entry.id)
       } catch (entryErr) {
+        await client.query('ROLLBACK TO SAVEPOINT sp_entry')
+        await client.query('RELEASE SAVEPOINT sp_entry')
         rejected.push({
           id: entry.id,
           error: entryErr instanceof Error ? entryErr.message : String(entryErr)

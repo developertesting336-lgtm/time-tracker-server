@@ -5,7 +5,16 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import dotenv from 'dotenv'
 import pg from 'pg'
-import { initDb, getPool, isUsingMemoryFallback, setMemoryFallback } from '../src/db.js'
+import crypto from 'crypto'
+import {
+  initDb,
+  getPool,
+  isUsingMemoryFallback,
+  setMemoryFallback,
+  createDevice,
+  upsertTimeEntries
+} from '../src/db.js'
+import type { TimeEntryWire } from '../src/types.js'
 
 dotenv.config({ path: '.env.test', override: true })
 
@@ -123,5 +132,119 @@ describe('PostgreSQL Migrations (real Postgres)', () => {
 
     const projRes2 = await pool2.query<{ count: string }>('SELECT COUNT(*) as count FROM projects')
     expect(Number(projRes2.rows[0].count)).toBe(3)
-  })
+  }, 20_000)
+
+  it('isolates failed entries with SAVEPOINT, is idempotent on re-push, and guards stale updated_at', async () => {
+    const device = await createDevice({
+      device_name: 'PG Test Device',
+      platform: 'win32',
+      hostname: 'pg-test',
+      token_hash: crypto.createHash('sha256').update('pg-test-token').digest('hex')
+    })
+
+    const entry1Id = crypto.randomUUID()
+    const entry2Id = crypto.randomUUID()
+    const entry3Id = crypto.randomUUID()
+    const seg1Id = crypto.randomUUID()
+    const seg3Id = crypto.randomUUID()
+
+    const entry1: TimeEntryWire = {
+      id: entry1Id,
+      project_id: 'proj_internal',
+      started_at: '2026-11-26T08:00:00.000Z',
+      ended_at: '2026-11-26T08:10:00.000Z',
+      duration_ms: 600_000,
+      accumulated_ms: 600_000,
+      status: 'stopped',
+      pause_reason: null,
+      idle_seconds: 0,
+      updated_at: '2026-11-26T08:10:05.000Z',
+      activity_segments: [
+        {
+          id: seg1Id,
+          entry_id: entry1Id,
+          app_name: 'Code',
+          window_title: 'editor',
+          started_at: '2026-11-26T08:00:00.000Z',
+          ended_at: '2026-11-26T08:05:00.000Z'
+        }
+      ]
+    }
+
+    // Entry 2 violates VARCHAR(50) on status -> should roll back to SAVEPOINT without aborting tx
+    const entry2Bad: TimeEntryWire = {
+      id: entry2Id,
+      project_id: 'proj_internal',
+      started_at: '2026-11-26T08:15:00.000Z',
+      ended_at: '2026-11-26T08:20:00.000Z',
+      duration_ms: 300_000,
+      accumulated_ms: 300_000,
+      status: 'invalid_status_exceeding_fifty_characters_varchar_limit_12345',
+      pause_reason: null,
+      idle_seconds: 0,
+      updated_at: '2026-11-26T08:20:05.000Z',
+      activity_segments: []
+    }
+
+    const entry3: TimeEntryWire = {
+      id: entry3Id,
+      project_id: 'proj_client_a',
+      started_at: '2026-11-26T08:25:00.000Z',
+      ended_at: '2026-11-26T08:35:00.000Z',
+      duration_ms: 600_000,
+      accumulated_ms: 600_000,
+      status: 'stopped',
+      pause_reason: null,
+      idle_seconds: 0,
+      updated_at: '2026-11-26T08:35:05.000Z',
+      activity_segments: [
+        {
+          id: seg3Id,
+          entry_id: entry3Id,
+          app_name: 'Chrome',
+          window_title: 'docs',
+          started_at: '2026-11-26T08:25:00.000Z',
+          ended_at: '2026-11-26T08:30:00.000Z'
+        }
+      ]
+    }
+
+    // 1. 3-entry batch: 1 and 3 accepted, 2 rejected, transaction commits
+    const batchRes = await upsertTimeEntries(device.id, [entry1, entry2Bad, entry3])
+    expect(batchRes.accepted_ids).toEqual([entry1Id, entry3Id])
+    expect(batchRes.rejected).toHaveLength(1)
+    expect(batchRes.rejected[0].id).toBe(entry2Id)
+    expect(batchRes.rejected[0].error.length).toBeGreaterThan(0)
+
+    const pool = getPool()!
+    const rowsAfterBatch = await pool.query<{ id: string }>(
+      'SELECT id FROM time_entries ORDER BY started_at ASC'
+    )
+    expect(rowsAfterBatch.rows.map((r) => r.id)).toEqual([entry1Id, entry3Id])
+
+    // 2. Idempotent re-push: no duplicates
+    const repushRes = await upsertTimeEntries(device.id, [entry1, entry3])
+    expect(repushRes.accepted_ids).toEqual([entry1Id, entry3Id])
+    expect(repushRes.rejected).toEqual([])
+
+    const entryCount = await pool.query<{ count: string }>('SELECT COUNT(*) as count FROM time_entries')
+    const segCount = await pool.query<{ count: string }>('SELECT COUNT(*) as count FROM activity_segments')
+    expect(Number(entryCount.rows[0].count)).toBe(2)
+    expect(Number(segCount.rows[0].count)).toBe(2)
+
+    // 3. Stale updated_at does not overwrite newer row
+    const staleEntry1: TimeEntryWire = {
+      ...entry1,
+      duration_ms: 999,
+      updated_at: '2026-11-26T08:09:00.000Z' // older than 08:10:05
+    }
+    const staleRes = await upsertTimeEntries(device.id, [staleEntry1])
+    expect(staleRes.accepted_ids).toEqual([entry1Id])
+
+    const row1 = await pool.query<{ duration_ms: string }>(
+      'SELECT duration_ms FROM time_entries WHERE id = $1',
+      [entry1Id]
+    )
+    expect(Number(row1.rows[0].duration_ms)).toBe(600_000)
+  }, 20_000)
 })
