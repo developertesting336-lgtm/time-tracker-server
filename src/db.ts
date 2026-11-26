@@ -3,7 +3,7 @@
 
 import pg from 'pg'
 import crypto from 'crypto'
-import { DeviceRecord, RefreshTokenRecord, TimeEntryWire, UserRecord } from './types.js'
+import { DeviceRecord, InputBucketWire, RefreshTokenRecord, TimeEntryWire, UserRecord } from './types.js'
 import { runMigrations } from './migrations/index.js'
 
 const { Pool } = pg
@@ -16,6 +16,7 @@ const memDevices = new Map<string, DeviceRecord>()
 const memProjects = new Map<string, { id: string; name: string }>()
 const memEntries = new Map<string, { entry: TimeEntryWire; deviceId: string }>()
 const memSegments = new Map<string, any>()
+const memInputBuckets = new Map<string, any>()
 
 // Pre-seed projects in memory
 memProjects.set('proj_internal', { id: 'proj_internal', name: 'Internal Tools' })
@@ -398,15 +399,20 @@ export async function touchDevice(deviceId: string): Promise<void> {
 export async function upsertTimeEntries(
   deviceId: string,
   entries: TimeEntryWire[],
-  userId: string | null = null
+  userId: string | null = null,
+  inputBuckets?: InputBucketWire[]
 ): Promise<{
   accepted_ids: string[]
   rejected: Array<{ id: string; error: string }>
   flagged: Array<{ id: string; reason: string }>
+  accepted_input_bucket_ids?: string[]
+  rejected_input_buckets?: Array<{ id: string; error: string }>
 }> {
   const accepted_ids: string[] = []
   const rejected: Array<{ id: string; error: string }> = []
   const flagged: Array<{ id: string; reason: string }> = []
+  const accepted_input_bucket_ids: string[] = []
+  const rejected_input_buckets: Array<{ id: string; error: string }> = []
 
   if (useMemoryFallback || !pool) {
     for (const entry of entries) {
@@ -436,7 +442,25 @@ export async function upsertTimeEntries(
         rejected.push({ id: entry.id, error: err instanceof Error ? err.message : String(err) })
       }
     }
-    return { accepted_ids, rejected, flagged }
+    if (inputBuckets && userId) {
+      for (const bucket of inputBuckets) {
+        if (!memEntries.has(bucket.entry_id)) {
+          rejected_input_buckets.push({ id: bucket.id, error: 'Parent entry not found' })
+          continue
+        }
+        memInputBuckets.set(`${bucket.entry_id}:${bucket.bucket_start}`, {
+          ...bucket,
+          user_id: userId
+        })
+        accepted_input_bucket_ids.push(bucket.id)
+      }
+    }
+    return {
+      accepted_ids,
+      rejected,
+      flagged,
+      ...(inputBuckets !== undefined ? { accepted_input_bucket_ids, rejected_input_buckets } : {})
+    }
   }
 
   // PostgreSQL client transaction
@@ -591,6 +615,57 @@ export async function upsertTimeEntries(
       }
     }
 
+    // Process input_buckets after entries in the same transaction, each in its own savepoint.
+    // Legacy device tokens (userId === null) ignore buckets without error.
+    if (inputBuckets !== undefined && userId !== null) {
+      for (const bucket of inputBuckets) {
+        await client.query('SAVEPOINT sp_bucket')
+        try {
+          const parentRes = await client.query<{ user_id: string | null }>(
+            `SELECT user_id FROM time_entries WHERE id = $1 LIMIT 1`,
+            [bucket.entry_id]
+          )
+          const parent = parentRes.rows[0]
+          if (!parent) {
+            throw new Error('Parent time entry does not exist')
+          }
+          if (parent.user_id !== userId) {
+            throw new Error('Parent time entry belongs to another user')
+          }
+
+          await client.query(
+            `INSERT INTO input_buckets (
+              entry_id, bucket_start, user_id, key_count, click_count, mouse_active_seconds
+            ) VALUES ($1, $2, $3, $4, $5, $6)
+            ON CONFLICT (entry_id, bucket_start) DO UPDATE SET
+              user_id = EXCLUDED.user_id,
+              key_count = EXCLUDED.key_count,
+              click_count = EXCLUDED.click_count,
+              mouse_active_seconds = EXCLUDED.mouse_active_seconds,
+              updated_at = NOW()`,
+            [
+              bucket.entry_id,
+              bucket.bucket_start,
+              userId,
+              bucket.key_count,
+              bucket.click_count,
+              bucket.mouse_active_seconds
+            ]
+          )
+
+          await client.query('RELEASE SAVEPOINT sp_bucket')
+          accepted_input_bucket_ids.push(bucket.id)
+        } catch (bucketErr) {
+          await client.query('ROLLBACK TO SAVEPOINT sp_bucket')
+          await client.query('RELEASE SAVEPOINT sp_bucket')
+          rejected_input_buckets.push({
+            id: bucket.id,
+            error: bucketErr instanceof Error ? bucketErr.message : String(bucketErr)
+          })
+        }
+      }
+    }
+
     await client.query('COMMIT')
   } catch (txErr) {
     await client.query('ROLLBACK')
@@ -599,7 +674,12 @@ export async function upsertTimeEntries(
     client.release()
   }
 
-  return { accepted_ids, rejected, flagged }
+  return {
+    accepted_ids,
+    rejected,
+    flagged,
+    ...(inputBuckets !== undefined ? { accepted_input_bucket_ids, rejected_input_buckets } : {})
+  }
 }
 
 /**

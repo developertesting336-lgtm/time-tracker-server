@@ -27,8 +27,19 @@ export const TimeEntryWireSchema = z
     id: z.string().uuid(),
     project_id: z.string().nullable().optional(),
     started_at: z.string().datetime({ message: 'started_at must be an ISO 8601 string' }),
-    ended_at: z.string().datetime({ message: 'ended_at must be an ISO 8601 string' }),
-    duration_ms: z.number().int().nonnegative().optional().default(0),
+    ended_at: z
+      .string()
+      .datetime({ message: 'ended_at must be an ISO 8601 string' })
+      .nullable()
+      .optional()
+      .default(null),
+    duration_ms: z
+      .number()
+      .int()
+      .nonnegative()
+      .nullable()
+      .optional()
+      .transform((v) => v ?? 0),
     accumulated_ms: z.number().int().nonnegative().optional().default(0),
     status: z.string().optional().default('stopped'),
     pause_reason: z.string().nullable().optional(),
@@ -44,8 +55,23 @@ export const TimeEntryWireSchema = z
 
 export type TimeEntryWire = z.infer<typeof TimeEntryWireSchema>
 
+export const InputBucketWireSchema = z.object({
+  id: z.string().min(1, 'id is required'),
+  entry_id: z.string().uuid('entry_id must be a valid UUID'),
+  bucket_start: z.string().datetime({ message: 'bucket_start must be an ISO 8601 string' }),
+  key_count: z.number().int().nonnegative(),
+  click_count: z.number().int().nonnegative(),
+  mouse_active_seconds: z.number().int().min(0).max(3600)
+})
+
+export type InputBucketWire = z.infer<typeof InputBucketWireSchema>
+
 export const SyncPushSchema = z.object({
-  entries: z.array(TimeEntryWireSchema).max(200, 'Batch size exceeds maximum limit of 200')
+  entries: z.array(TimeEntryWireSchema).max(200, 'Batch size exceeds maximum limit of 200'),
+  input_buckets: z
+    .array(InputBucketWireSchema)
+    .max(500, 'input_buckets batch size exceeds maximum limit of 500')
+    .optional()
 })
 
 export type SyncPushInput = z.infer<typeof SyncPushSchema>

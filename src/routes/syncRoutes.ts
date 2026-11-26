@@ -21,18 +21,23 @@ syncRouter.post('/push', requireAuth, async (req: AuthenticatedRequest, res: Res
     return
   }
 
-  const { entries } = parseResult.data
+  const { entries, input_buckets } = parseResult.data
   const deviceId = req.device!.id
   const userId = req.user?.id ?? req.device?.user_id ?? null
 
   try {
-    const result = await upsertTimeEntries(deviceId, entries, userId)
-    res.json({
+    const result = await upsertTimeEntries(deviceId, entries, userId, input_buckets)
+    const responseBody: Record<string, unknown> = {
       success: true,
       accepted_ids: result.accepted_ids,
       rejected: result.rejected,
       flagged: result.flagged
-    })
+    }
+    if (input_buckets !== undefined) {
+      responseBody.accepted_input_bucket_ids = result.accepted_input_bucket_ids ?? []
+      responseBody.rejected_input_buckets = result.rejected_input_buckets ?? []
+    }
+    res.json(responseBody)
   } catch (err) {
     console.error('[syncRoutes] Batch sync error:', err)
     res.status(500).json({ error: 'Failed to process sync batch' })

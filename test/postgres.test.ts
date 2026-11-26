@@ -969,4 +969,264 @@ describe('PostgreSQL Migrations (real Postgres)', () => {
     expect(legacyPush.body.accepted_ids).toEqual([legacyEntryId])
     delete process.env.ALLOW_LEGACY_DEVICE_AUTH
   }, 45_000)
+
+  it('supports open entry lifecycle (running -> paused -> stopped + stale guard) and input_buckets push with savepoints & ownership checks', async () => {
+    const app = createApp()
+    const pool = getPool()!
+
+    const emp1Email = 'buckets-emp1@example.com'
+    const emp2Email = 'buckets-emp2@example.com'
+    const empPass = 'BucketsTestPassword123!'
+    const hash = await hashPassword(empPass)
+
+    await pool.query(
+      `INSERT INTO users (email, name, password_hash, role, must_change_password)
+       VALUES ($1, 'Emp One', $3, 'employee', false), ($2, 'Emp Two', $3, 'employee', false)`,
+      [emp1Email, emp2Email, hash]
+    )
+
+    const login1 = await request(app).post('/api/auth/login').send({
+      email: emp1Email,
+      password: empPass,
+      device: { name: 'Emp1PC', platform: 'win32', hostname: 'e1' }
+    })
+    const login2 = await request(app).post('/api/auth/login').send({
+      email: emp2Email,
+      password: empPass,
+      device: { name: 'Emp2PC', platform: 'win32', hostname: 'e2' }
+    })
+    const tok1 = login1.body.access_token as string
+    const tok2 = login2.body.access_token as string
+    const user1Id = login1.body.user.id as string
+
+    // 1. Open entry lifecycle: running -> paused -> stopped -> stale running ignored
+    const openEntryId = crypto.randomUUID()
+    const pushRunning = await request(app)
+      .post('/api/sync/push')
+      .set('Authorization', `Bearer ${tok1}`)
+      .send({
+        entries: [
+          {
+            id: openEntryId,
+            project_id: `personal_${user1Id}`,
+            started_at: '2026-11-26T10:00:00.000Z',
+            ended_at: null,
+            duration_ms: 0,
+            accumulated_ms: 0,
+            status: 'running',
+            updated_at: '2026-11-26T10:01:00.000Z',
+            activity_segments: []
+          }
+        ]
+      })
+    expect(pushRunning.status).toBe(200)
+    expect(pushRunning.body.accepted_ids).toEqual([openEntryId])
+    expect(pushRunning.body.accepted_input_bucket_ids).toBeUndefined()
+    expect(pushRunning.body.rejected_input_buckets).toBeUndefined()
+
+    const pushPaused = await request(app)
+      .post('/api/sync/push')
+      .set('Authorization', `Bearer ${tok1}`)
+      .send({
+        entries: [
+          {
+            id: openEntryId,
+            project_id: `personal_${user1Id}`,
+            started_at: '2026-11-26T10:00:00.000Z',
+            ended_at: null,
+            duration_ms: 60_000,
+            accumulated_ms: 60_000,
+            status: 'paused',
+            pause_reason: 'manual',
+            updated_at: '2026-11-26T10:02:00.000Z',
+            activity_segments: []
+          }
+        ]
+      })
+    expect(pushPaused.status).toBe(200)
+
+    const pushStopped = await request(app)
+      .post('/api/sync/push')
+      .set('Authorization', `Bearer ${tok1}`)
+      .send({
+        entries: [
+          {
+            id: openEntryId,
+            project_id: `personal_${user1Id}`,
+            started_at: '2026-11-26T10:00:00.000Z',
+            ended_at: '2026-11-26T10:05:00.000Z',
+            duration_ms: 240_000,
+            accumulated_ms: 240_000,
+            status: 'stopped',
+            updated_at: '2026-11-26T10:05:00.000Z',
+            activity_segments: []
+          }
+        ]
+      })
+    expect(pushStopped.status).toBe(200)
+
+    // Re-push older running version -> must NOT overwrite stopped entry
+    await request(app)
+      .post('/api/sync/push')
+      .set('Authorization', `Bearer ${tok1}`)
+      .send({
+        entries: [
+          {
+            id: openEntryId,
+            project_id: `personal_${user1Id}`,
+            started_at: '2026-11-26T10:00:00.000Z',
+            ended_at: null,
+            duration_ms: 0,
+            accumulated_ms: 0,
+            status: 'running',
+            updated_at: '2026-11-26T10:01:00.000Z',
+            activity_segments: []
+          }
+        ]
+      })
+
+    const entryRow = await pool.query<{ status: string; ended_at: Date | null }>(
+      'SELECT status, ended_at FROM time_entries WHERE id = $1',
+      [openEntryId]
+    )
+    expect(entryRow.rows[0].status).toBe('stopped')
+    expect(entryRow.rows[0].ended_at).not.toBeNull()
+
+    // 2. Emp2 creates an entry to test cross-user rejection
+    const emp2EntryId = crypto.randomUUID()
+    await request(app)
+      .post('/api/sync/push')
+      .set('Authorization', `Bearer ${tok2}`)
+      .send({
+        entries: [
+          {
+            id: emp2EntryId,
+            project_id: `personal_${login2.body.user.id}`,
+            started_at: '2026-11-26T10:00:00.000Z',
+            ended_at: '2026-11-26T10:05:00.000Z',
+            duration_ms: 300_000,
+            status: 'stopped',
+            updated_at: '2026-11-26T10:05:00.000Z',
+            activity_segments: []
+          }
+        ]
+      })
+
+    // 3. Batch with: same-batch entry bucket, existing-server entry bucket, other-user bucket, nonexistent-entry bucket
+    const sameBatchEntryId = crypto.randomUUID()
+    const missingEntryId = crypto.randomUUID()
+    const bucketBatchRes = await request(app)
+      .post('/api/sync/push')
+      .set('Authorization', `Bearer ${tok1}`)
+      .send({
+        entries: [
+          {
+            id: sameBatchEntryId,
+            project_id: `personal_${user1Id}`,
+            started_at: '2026-11-26T11:00:00.000Z',
+            ended_at: null,
+            duration_ms: 0,
+            status: 'running',
+            updated_at: '2026-11-26T11:01:00.000Z',
+            activity_segments: []
+          }
+        ],
+        input_buckets: [
+          {
+            id: 'b-same-batch',
+            entry_id: sameBatchEntryId,
+            bucket_start: '2026-11-26T11:00:00.000Z',
+            key_count: 10,
+            click_count: 4,
+            mouse_active_seconds: 30,
+            extra_ignored_field: 'ignored'
+          },
+          {
+            id: 'b-other-user',
+            entry_id: emp2EntryId,
+            bucket_start: '2026-11-26T10:00:00.000Z',
+            key_count: 5,
+            click_count: 2,
+            mouse_active_seconds: 10
+          },
+          {
+            id: 'b-missing-entry',
+            entry_id: missingEntryId,
+            bucket_start: '2026-11-26T10:00:00.000Z',
+            key_count: 1,
+            click_count: 1,
+            mouse_active_seconds: 5
+          },
+          {
+            id: 'b-existing-server',
+            entry_id: openEntryId,
+            bucket_start: '2026-11-26T10:00:00.000Z',
+            key_count: 42,
+            click_count: 12,
+            mouse_active_seconds: 55
+          }
+        ]
+      })
+
+    expect(bucketBatchRes.status).toBe(200)
+    expect(bucketBatchRes.body.accepted_ids).toEqual([sameBatchEntryId])
+    expect(bucketBatchRes.body.accepted_input_bucket_ids).toEqual([
+      'b-same-batch',
+      'b-existing-server'
+    ])
+    expect(bucketBatchRes.body.rejected_input_buckets.map((r: any) => r.id)).toEqual([
+      'b-other-user',
+      'b-missing-entry'
+    ])
+
+    // 4. Re-push idempotency (updates counts, row count stays 2)
+    const repushBucket = await request(app)
+      .post('/api/sync/push')
+      .set('Authorization', `Bearer ${tok1}`)
+      .send({
+        entries: [],
+        input_buckets: [
+          {
+            id: 'b-existing-server',
+            entry_id: openEntryId,
+            bucket_start: '2026-11-26T10:00:00.000Z',
+            key_count: 50,
+            click_count: 15,
+            mouse_active_seconds: 58
+          }
+        ]
+      })
+    expect(repushBucket.status).toBe(200)
+    expect(repushBucket.body.accepted_input_bucket_ids).toEqual(['b-existing-server'])
+
+    const countRes = await pool.query<{ count: string }>(
+      'SELECT COUNT(*) as count FROM input_buckets'
+    )
+    expect(Number(countRes.rows[0].count)).toBe(2)
+
+    // 5. Legacy device token with input_buckets does not error (buckets ignored)
+    process.env.ALLOW_LEGACY_DEVICE_AUTH = 'true'
+    const legacyReg = await request(app)
+      .post('/api/auth/register-device')
+      .send({ device_name: 'LegacyBucketPC' })
+    const legacyRes = await request(app)
+      .post('/api/sync/push')
+      .set('Authorization', `Bearer ${legacyReg.body.token}`)
+      .send({
+        entries: [],
+        input_buckets: [
+          {
+            id: 'b-legacy',
+            entry_id: openEntryId,
+            bucket_start: '2026-11-26T10:00:00.000Z',
+            key_count: 1,
+            click_count: 1,
+            mouse_active_seconds: 1
+          }
+        ]
+      })
+    expect(legacyRes.status).toBe(200)
+    expect(legacyRes.body.accepted_input_bucket_ids).toEqual([])
+    delete process.env.ALLOW_LEGACY_DEVICE_AUTH
+  }, 45_000)
 })
