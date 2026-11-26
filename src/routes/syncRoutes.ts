@@ -30,7 +30,8 @@ syncRouter.post('/push', requireAuth, async (req: AuthenticatedRequest, res: Res
     res.json({
       success: true,
       accepted_ids: result.accepted_ids,
-      rejected: result.rejected
+      rejected: result.rejected,
+      flagged: result.flagged
     })
   } catch (err) {
     console.error('[syncRoutes] Batch sync error:', err)

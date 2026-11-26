@@ -399,9 +399,14 @@ export async function upsertTimeEntries(
   deviceId: string,
   entries: TimeEntryWire[],
   userId: string | null = null
-): Promise<{ accepted_ids: string[]; rejected: Array<{ id: string; error: string }> }> {
+): Promise<{
+  accepted_ids: string[]
+  rejected: Array<{ id: string; error: string }>
+  flagged: Array<{ id: string; reason: string }>
+}> {
   const accepted_ids: string[] = []
   const rejected: Array<{ id: string; error: string }> = []
+  const flagged: Array<{ id: string; reason: string }> = []
 
   if (useMemoryFallback || !pool) {
     for (const entry of entries) {
@@ -431,7 +436,7 @@ export async function upsertTimeEntries(
         rejected.push({ id: entry.id, error: err instanceof Error ? err.message : String(err) })
       }
     }
-    return { accepted_ids, rejected }
+    return { accepted_ids, rejected, flagged }
   }
 
   // PostgreSQL client transaction
@@ -439,14 +444,78 @@ export async function upsertTimeEntries(
   try {
     await client.query('BEGIN')
 
+    let userPersonalProjectId: string | null = null
+    if (userId) {
+      const personalRes = await client.query<{ id: string }>(
+        `SELECT id FROM projects WHERE is_personal = true AND owner_id = $1 LIMIT 1`,
+        [userId]
+      )
+      if (personalRes.rows[0]) {
+        userPersonalProjectId = personalRes.rows[0].id
+      } else {
+        userPersonalProjectId = `personal_${userId}`
+        await client.query(
+          `INSERT INTO projects (id, name, owner_id, is_personal, created_by)
+           VALUES ($1, 'Personal', $2, true, $2)
+           ON CONFLICT (id) DO NOTHING`,
+          [userPersonalProjectId, userId]
+        )
+      }
+    }
+
     for (const entry of entries) {
       await client.query('SAVEPOINT sp_entry')
       try {
-        if (entry.project_id) {
-          await client.query(
-            `INSERT INTO projects (id, name) VALUES ($1, $2) ON CONFLICT (id) DO NOTHING`,
-            [entry.project_id, 'Project']
-          )
+        let effectiveProjectId: string | null = entry.project_id || null
+        let originalProjectId: string | null = null
+        let flagReason: string | null = null
+
+        if (userId) {
+          if (!effectiveProjectId) {
+            effectiveProjectId = userPersonalProjectId
+            originalProjectId = null
+            flagReason = 'unknown_project'
+          } else {
+            const projRes = await client.query<{
+              id: string
+              is_personal: boolean
+              owner_id: string | null
+              archived_at: Date | null
+            }>(
+              `SELECT id, is_personal, owner_id, archived_at FROM projects WHERE id = $1 LIMIT 1`,
+              [effectiveProjectId]
+            )
+            const proj = projRes.rows[0]
+            if (!proj) {
+              originalProjectId = effectiveProjectId
+              effectiveProjectId = userPersonalProjectId
+              flagReason = 'unknown_project'
+            } else if (proj.is_personal) {
+              if (proj.owner_id !== userId) {
+                originalProjectId = effectiveProjectId
+                effectiveProjectId = userPersonalProjectId
+                flagReason = 'invalid_personal'
+              }
+            } else if (proj.archived_at !== null) {
+              flagReason = 'archived'
+            } else {
+              const memberRes = await client.query(
+                `SELECT 1 FROM project_members WHERE project_id = $1 AND user_id = $2 LIMIT 1`,
+                [proj.id, userId]
+              )
+              if (memberRes.rowCount === 0) {
+                flagReason = 'not_assigned'
+              }
+            }
+          }
+        } else {
+          // TODO: remove legacy auto-create project behavior in legacy-auth cleanup
+          if (effectiveProjectId) {
+            await client.query(
+              `INSERT INTO projects (id, name) VALUES ($1, $2) ON CONFLICT (id) DO NOTHING`,
+              [effectiveProjectId, 'Project']
+            )
+          }
         }
 
         // Upsert time_entry with updated_at guard
@@ -454,8 +523,8 @@ export async function upsertTimeEntries(
           `INSERT INTO time_entries (
             id, device_id, user_id, project_id, started_at, ended_at,
             duration_ms, accumulated_ms, status, pause_reason,
-            idle_seconds, updated_at
-          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+            idle_seconds, original_project_id, flag_reason, flagged_at, updated_at
+          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
           ON CONFLICT (id) DO UPDATE SET
             user_id = COALESCE(EXCLUDED.user_id, time_entries.user_id),
             project_id = EXCLUDED.project_id,
@@ -466,13 +535,16 @@ export async function upsertTimeEntries(
             status = EXCLUDED.status,
             pause_reason = EXCLUDED.pause_reason,
             idle_seconds = EXCLUDED.idle_seconds,
+            original_project_id = EXCLUDED.original_project_id,
+            flag_reason = EXCLUDED.flag_reason,
+            flagged_at = EXCLUDED.flagged_at,
             updated_at = EXCLUDED.updated_at
           WHERE EXCLUDED.updated_at > time_entries.updated_at`,
           [
             entry.id,
             deviceId,
             userId,
-            entry.project_id || null,
+            effectiveProjectId,
             entry.started_at,
             entry.ended_at,
             entry.duration_ms || 0,
@@ -480,6 +552,9 @@ export async function upsertTimeEntries(
             entry.status || 'stopped',
             entry.pause_reason || null,
             entry.idle_seconds || 0,
+            originalProjectId,
+            flagReason,
+            flagReason ? new Date().toISOString() : null,
             entry.updated_at
           ]
         )
@@ -503,6 +578,9 @@ export async function upsertTimeEntries(
 
         await client.query('RELEASE SAVEPOINT sp_entry')
         accepted_ids.push(entry.id)
+        if (flagReason) {
+          flagged.push({ id: entry.id, reason: flagReason })
+        }
       } catch (entryErr) {
         await client.query('ROLLBACK TO SAVEPOINT sp_entry')
         await client.query('RELEASE SAVEPOINT sp_entry')
@@ -521,7 +599,7 @@ export async function upsertTimeEntries(
     client.release()
   }
 
-  return { accepted_ids, rejected }
+  return { accepted_ids, rejected, flagged }
 }
 
 /**
@@ -558,7 +636,9 @@ export async function getAllEntries(
   const entriesRes = await pool.query(
     `SELECT t.id, t.device_id, t.user_id, t.project_id, p.name AS project_name,
             t.started_at, t.ended_at, t.duration_ms, t.accumulated_ms,
-            t.status, t.pause_reason, t.idle_seconds, t.created_at, t.updated_at
+            t.status, t.pause_reason, t.idle_seconds,
+            t.original_project_id, t.flag_reason, t.flagged_at,
+            t.created_at, t.updated_at
      FROM time_entries t
      LEFT JOIN projects p ON p.id = t.project_id
      ${whereClause}

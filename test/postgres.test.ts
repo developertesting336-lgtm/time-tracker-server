@@ -849,4 +849,121 @@ describe('PostgreSQL Migrations (real Postgres)', () => {
       .set('Authorization', `Bearer ${empLogin.body.access_token}`)
     expect(empMineInclArchived.body.projects.map((p: any) => p.id)).toContain(alphaId)
   }, 45_000)
+
+  it('flags unknown, invalid_personal, not_assigned, and archived projects on push without rejecting, re-evaluates on upsert, and preserves legacy token', async () => {
+    const app = createApp()
+    const pw = 'Push-Flag-Test-Password-123!'
+    await seedDevUsers(pw)
+
+    const adminLogin = await request(app).post('/api/auth/login').send({
+      email: 'admin@test.local',
+      password: pw,
+      device: { name: 'FlagAdmin' }
+    })
+    const empLogin = await request(app).post('/api/auth/login').send({
+      email: 'employee@test.local',
+      password: pw,
+      device: { name: 'FlagEmp' }
+    })
+
+    // Create active project (unassigned to employee initially) and archived project
+    const activeProjRes = await request(app)
+      .post('/api/projects')
+      .set('Authorization', `Bearer ${adminLogin.body.access_token}`)
+      .send({ name: 'Unassigned Active' })
+    const activeProjId = activeProjRes.body.project.id as string
+
+    const archProjRes = await request(app)
+      .post('/api/projects')
+      .set('Authorization', `Bearer ${adminLogin.body.access_token}`)
+      .send({ name: 'Archived Target' })
+    const archProjId = archProjRes.body.project.id as string
+    await request(app)
+      .patch(`/api/projects/${archProjId}`)
+      .set('Authorization', `Bearer ${adminLogin.body.access_token}`)
+      .send({ archived: true })
+
+    const makeEntry = (id: string, projectId: string | null, updatedAt = '2026-11-26T10:00:00.000Z') => ({
+      id,
+      project_id: projectId,
+      started_at: '2026-11-26T09:50:00.000Z',
+      ended_at: '2026-11-26T09:55:00.000Z',
+      duration_ms: 300_000,
+      accumulated_ms: 300_000,
+      status: 'stopped',
+      updated_at: updatedAt,
+      activity_segments: []
+    })
+
+    const eUnknown = crypto.randomUUID()
+    const eInvalidPers = crypto.randomUUID()
+    const eNotAssigned = crypto.randomUUID()
+    const eArchived = crypto.randomUUID()
+    const eOwnPersonal = crypto.randomUUID()
+
+    const pushRes = await request(app)
+      .post('/api/sync/push')
+      .set('Authorization', `Bearer ${empLogin.body.access_token}`)
+      .send({
+        entries: [
+          makeEntry(eUnknown, 'proj_does_not_exist'),
+          makeEntry(eInvalidPers, `personal_${adminLogin.body.user.id}`),
+          makeEntry(eNotAssigned, activeProjId),
+          makeEntry(eArchived, archProjId),
+          makeEntry(eOwnPersonal, `personal_${empLogin.body.user.id}`)
+        ]
+      })
+
+    expect(pushRes.status).toBe(200)
+    expect(pushRes.body.accepted_ids).toHaveLength(5)
+    expect(pushRes.body.rejected).toHaveLength(0)
+    expect(pushRes.body.flagged).toEqual([
+      { id: eUnknown, reason: 'unknown_project' },
+      { id: eInvalidPers, reason: 'invalid_personal' },
+      { id: eNotAssigned, reason: 'not_assigned' },
+      { id: eArchived, reason: 'archived' }
+    ])
+
+    // Flagged entries endpoint on activeProjId shows eNotAssigned
+    const flaggedListRes = await request(app)
+      .get(`/api/projects/${activeProjId}/flagged-entries`)
+      .set('Authorization', `Bearer ${adminLogin.body.access_token}`)
+    expect(flaggedListRes.status).toBe(200)
+    expect(flaggedListRes.body.entries.map((e: any) => e.id)).toContain(eNotAssigned)
+
+    // Assign employee to activeProjId, then re-push eNotAssigned with newer updated_at -> flag clears!
+    await request(app)
+      .post(`/api/projects/${activeProjId}/members`)
+      .set('Authorization', `Bearer ${adminLogin.body.access_token}`)
+      .send({ user_id: empLogin.body.user.id, role_in_project: 'member' })
+
+    const repushRes = await request(app)
+      .post('/api/sync/push')
+      .set('Authorization', `Bearer ${empLogin.body.access_token}`)
+      .send({
+        entries: [makeEntry(eNotAssigned, activeProjId, '2026-11-26T10:05:00.000Z')]
+      })
+    expect(repushRes.status).toBe(200)
+    expect(repushRes.body.flagged).toEqual([])
+
+    const empEntries = await request(app)
+      .get('/api/entries')
+      .set('Authorization', `Bearer ${empLogin.body.access_token}`)
+    const clearedEntry = empEntries.body.entries.find((e: any) => e.id === eNotAssigned)
+    expect(clearedEntry.flag_reason).toBeNull()
+
+    // Legacy device token still works with ALLOW_LEGACY_DEVICE_AUTH=true
+    process.env.ALLOW_LEGACY_DEVICE_AUTH = 'true'
+    const legacyReg = await request(app)
+      .post('/api/auth/register-device')
+      .send({ device_name: 'LegacyPushPC' })
+    const legacyEntryId = crypto.randomUUID()
+    const legacyPush = await request(app)
+      .post('/api/sync/push')
+      .set('Authorization', `Bearer ${legacyReg.body.token}`)
+      .send({ entries: [makeEntry(legacyEntryId, 'proj_legacy_auto')] })
+    expect(legacyPush.status).toBe(200)
+    expect(legacyPush.body.accepted_ids).toEqual([legacyEntryId])
+    delete process.env.ALLOW_LEGACY_DEVICE_AUTH
+  }, 45_000)
 })
