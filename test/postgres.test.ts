@@ -6,6 +6,7 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import dotenv from 'dotenv'
 import pg from 'pg'
 import crypto from 'crypto'
+import { spawnSync } from 'child_process'
 import request from 'supertest'
 import { createApp } from '../src/app.js'
 import { hashPassword } from '../src/services/authService.js'
@@ -314,21 +315,35 @@ describe('PostgreSQL Migrations (real Postgres)', () => {
     expect(meRes.status).toBe(200)
     expect(meRes.body.user.id).toBe(userId)
 
-    // 3. Refresh rotation & reuse detection
+    // 3. Refresh rotation & reuse detection (beyond 10s grace window)
     const refresh1 = await request(app).post('/api/auth/refresh').send({
       refresh_token: loginRes.body.refresh_token
     })
     expect(refresh1.status).toBe(200)
     expect(refresh1.body.refresh_token).not.toBe(loginRes.body.refresh_token)
 
-    // Reuse old refresh token -> 401 and revokes all tokens on that device
+    // Within 10s grace window: old token returns 401 WITHOUT revoking device's new token
+    const graceReuseRes = await request(app).post('/api/auth/refresh').send({
+      refresh_token: loginRes.body.refresh_token
+    })
+    expect(graceReuseRes.status).toBe(401)
+
+    const refresh2 = await request(app).post('/api/auth/refresh').send({
+      refresh_token: refresh1.body.refresh_token
+    })
+    expect(refresh2.status).toBe(200)
+
+    // Beyond 10s grace window: reuse triggers full device revocation
+    const oldHash = crypto.createHash('sha256').update(loginRes.body.refresh_token).digest('hex')
+    await pool.query("UPDATE refresh_tokens SET revoked_at = NOW() - INTERVAL '15 seconds' WHERE token_hash = $1", [oldHash])
+
     const reuseRes = await request(app).post('/api/auth/refresh').send({
       refresh_token: loginRes.body.refresh_token
     })
     expect(reuseRes.status).toBe(401)
 
     const afterReuseRes = await request(app).post('/api/auth/refresh').send({
-      refresh_token: refresh1.body.refresh_token
+      refresh_token: refresh2.body.refresh_token
     })
     expect(afterReuseRes.status).toBe(401)
 
@@ -552,4 +567,155 @@ describe('PostgreSQL Migrations (real Postgres)', () => {
       .set('Authorization', `Bearer ${empLogin.body.access_token}`)
     expect(afterRevoke.status).toBe(401)
   }, 30_000)
+
+  it('verifies change-password, reset-password, concurrent refresh race, and CLI seed/create-admin scripts', async () => {
+    const app = createApp()
+    const pool = getPool()!
+    const initialPw = 'Initial-Test-Password-123!'
+    const nextPw = 'Updated-Test-Password-456!'
+
+    // Ensure admin exists
+    await seedDevUsers(initialPw)
+
+    // Login employee on two devices
+    const dev1 = await request(app).post('/api/auth/login').send({
+      email: 'employee@test.local',
+      password: initialPw,
+      device: { name: 'Dev1' }
+    })
+    const dev2 = await request(app).post('/api/auth/login').send({
+      email: 'employee@test.local',
+      password: initialPw,
+      device: { name: 'Dev2' }
+    })
+    expect(dev1.status).toBe(200)
+    expect(dev2.status).toBe(200)
+
+    // Change password: wrong current -> 401, short new -> 400
+    expect(
+      (
+        await request(app)
+          .post('/api/auth/change-password')
+          .set('Authorization', `Bearer ${dev1.body.access_token}`)
+          .send({ current_password: 'WrongPassword123!', new_password: nextPw })
+      ).status
+    ).toBe(401)
+
+    expect(
+      (
+        await request(app)
+          .post('/api/auth/change-password')
+          .set('Authorization', `Bearer ${dev1.body.access_token}`)
+          .send({ current_password: initialPw, new_password: 'short' })
+      ).status
+    ).toBe(400)
+
+    // Valid change-password clears must_change_password and revokes OTHER devices' refresh tokens
+    const cpRes = await request(app)
+      .post('/api/auth/change-password')
+      .set('Authorization', `Bearer ${dev1.body.access_token}`)
+      .send({ current_password: initialPw, new_password: nextPw })
+    expect(cpRes.status).toBe(200)
+
+    const dev2Refresh = await request(app)
+      .post('/api/auth/refresh')
+      .send({ refresh_token: dev2.body.refresh_token })
+    expect(dev2Refresh.status).toBe(401)
+
+    // Current device's refresh token still works
+    const dev1Refresh = await request(app)
+      .post('/api/auth/refresh')
+      .send({ refresh_token: dev1.body.refresh_token })
+    expect(dev1Refresh.status).toBe(200)
+
+    // Concurrent refresh race on dev1Refresh.body.refresh_token -> 1x 200, 1x 401
+    const [raceA, raceB] = await Promise.all([
+      request(app).post('/api/auth/refresh').send({ refresh_token: dev1Refresh.body.refresh_token }),
+      request(app).post('/api/auth/refresh').send({ refresh_token: dev1Refresh.body.refresh_token })
+    ])
+    const raceStatuses = [raceA.status, raceB.status].sort()
+    expect(raceStatuses).toEqual([200, 401])
+    const winner = raceA.status === 200 ? raceA : raceB
+
+    // Winning token remains usable (not revoked by the losing concurrent call)
+    const afterRace = await request(app)
+      .post('/api/auth/refresh')
+      .send({ refresh_token: winner.body.refresh_token })
+    expect(afterRace.status).toBe(200)
+
+    // Reset-password: employee gets 403, admin succeeds and revokes all user refresh tokens
+    const adminLogin = await request(app).post('/api/auth/login').send({
+      email: 'admin@test.local',
+      password: initialPw,
+      device: { name: 'AdminDev' }
+    })
+    expect(adminLogin.status).toBe(200)
+
+    const empResetAttempt = await request(app)
+      .post(`/api/users/${dev1.body.user.id}/reset-password`)
+      .set('Authorization', `Bearer ${afterRace.body.access_token}`)
+      .send({ temporary_password: 'Reset-Temp-Password-123!' })
+    expect(empResetAttempt.status).toBe(403)
+
+    const adminReset = await request(app)
+      .post(`/api/users/${dev1.body.user.id}/reset-password`)
+      .set('Authorization', `Bearer ${adminLogin.body.access_token}`)
+      .send({ temporary_password: 'Reset-Temp-Password-123!' })
+    expect(adminReset.status).toBe(200)
+
+    const empAfterReset = await request(app)
+      .post('/api/auth/refresh')
+      .send({ refresh_token: afterRace.body.refresh_token })
+    expect(empAfterReset.status).toBe(401)
+
+    const empRow = await pool.query<{ must_change_password: boolean }>(
+      'SELECT must_change_password FROM users WHERE id = $1',
+      [dev1.body.user.id]
+    )
+    expect(empRow.rows[0].must_change_password).toBe(true)
+
+    // CLI child process tests (seed:dev & create-admin)
+    const childEnvBase = {
+      ...process.env,
+      DATABASE_URL: testDbUrl,
+      NODE_ENV: 'test',
+      SEED_PASSWORD: 'Cli-Seed-Password-12345!',
+      ADMIN_PASSWORD: 'Cli-Admin-Password-12345!'
+    }
+
+    const seed1 = spawnSync('npm.cmd', ['run', 'seed:dev'], {
+      shell: true,
+      env: childEnvBase,
+      encoding: 'utf-8'
+    })
+    expect(seed1.status).toBe(0)
+
+    const seed2 = spawnSync('npm.cmd', ['run', 'seed:dev'], {
+      shell: true,
+      env: childEnvBase,
+      encoding: 'utf-8'
+    })
+    expect(seed2.status).toBe(0)
+
+    const seedProd = spawnSync('npm.cmd', ['run', 'seed:dev'], {
+      shell: true,
+      env: { ...childEnvBase, NODE_ENV: 'production' },
+      encoding: 'utf-8'
+    })
+    expect(seedProd.status).not.toBe(0)
+
+    const createAdmin1 = spawnSync(
+      'npm.cmd',
+      ['run', 'create-admin', '--', '--email', 'cli-admin@test.local', '--name', 'CLI Admin'],
+      { shell: true, env: childEnvBase, encoding: 'utf-8' }
+    )
+    expect(createAdmin1.status).toBe(0)
+
+    const createAdminDup = spawnSync(
+      'npm.cmd',
+      ['run', 'create-admin', '--', '--email', 'cli-admin@test.local', '--name', 'CLI Admin'],
+      { shell: true, env: childEnvBase, encoding: 'utf-8' }
+    )
+    expect(createAdminDup.status).not.toBe(0)
+  }, 45_000)
 })

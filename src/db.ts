@@ -260,7 +260,9 @@ export async function createRefreshToken(input: {
 export async function getRefreshTokenByHash(tokenHash: string): Promise<RefreshTokenRecord | null> {
   if (!pool) return null
   const res = await pool.query<RefreshTokenRecord>(
-    `SELECT id, user_id, device_id, token_hash, expires_at, revoked_at, replaced_by, created_at
+    `SELECT id, user_id, device_id, token_hash, expires_at, revoked_at,
+            CASE WHEN revoked_at IS NOT NULL THEN EXTRACT(EPOCH FROM (NOW() - revoked_at)) * 1000 ELSE NULL END AS revoked_age_ms,
+            replaced_by, created_at
      FROM refresh_tokens WHERE token_hash = $1 LIMIT 1`,
     [tokenHash]
   )
@@ -331,7 +333,7 @@ export async function revokeAllDeviceRefreshTokens(deviceId: string): Promise<vo
 export async function updateUserPasswordAndRevokeOtherTokens(
   userId: string,
   newPasswordHash: string,
-  keepRefreshTokenHash?: string
+  keepDeviceId?: string
 ): Promise<void> {
   if (!pool) {
     throw new Error('PostgreSQL is required for password updates')
@@ -345,12 +347,12 @@ export async function updateUserPasswordAndRevokeOtherTokens(
        WHERE id = $2`,
       [newPasswordHash, userId]
     )
-    if (keepRefreshTokenHash) {
+    if (keepDeviceId) {
       await client.query(
         `UPDATE refresh_tokens
          SET revoked_at = COALESCE(revoked_at, NOW())
-         WHERE user_id = $1 AND token_hash <> $2`,
-        [userId, keepRefreshTokenHash]
+         WHERE user_id = $1 AND device_id <> $2`,
+        [userId, keepDeviceId]
       )
     } else {
       await client.query(

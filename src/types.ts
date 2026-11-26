@@ -117,6 +117,7 @@ export interface RefreshTokenRecord {
   token_hash: string
   expires_at: Date
   revoked_at: Date | null
+  revoked_age_ms?: number | null
   replaced_by: string | null
   created_at: Date
 }

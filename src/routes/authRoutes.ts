@@ -164,9 +164,15 @@ authRouter.post('/refresh', authIpLimiter, async (req: Request, res: Response): 
       return
     }
 
-    // Reuse detection: revoked token presented again -> revoke all tokens for that device
+    // Reuse detection with 10-second grace window for concurrent refresh races
     if (existing.revoked_at !== null) {
-      await revokeAllDeviceRefreshTokens(existing.device_id)
+      const revokedAgeMs =
+        typeof existing.revoked_age_ms === 'number'
+          ? existing.revoked_age_ms
+          : Number(existing.revoked_age_ms ?? 0)
+      if (revokedAgeMs >= 10_000) {
+        await revokeAllDeviceRefreshTokens(existing.device_id)
+      }
       res.status(401).json({ error: 'Refresh token revoked' })
       return
     }
@@ -195,7 +201,7 @@ authRouter.post('/refresh', authIpLimiter, async (req: Request, res: Response): 
     })
 
     if (!rotated) {
-      await revokeAllDeviceRefreshTokens(existing.device_id)
+      // Lost a concurrent race on the same token (within grace window); do not revoke device
       res.status(401).json({ error: 'Refresh token revoked' })
       return
     }
@@ -313,7 +319,7 @@ authRouter.post(
       }
 
       const nextHash = await hashPassword(parseResult.data.new_password)
-      await updateUserPasswordAndRevokeOtherTokens(user.id, nextHash)
+      await updateUserPasswordAndRevokeOtherTokens(user.id, nextHash, req.device?.id)
       res.json({ success: true })
     } catch (err) {
       console.error(
