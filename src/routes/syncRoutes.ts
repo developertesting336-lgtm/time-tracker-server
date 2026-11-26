@@ -4,14 +4,14 @@
 import { Router, Response } from 'express'
 import { SyncPushSchema } from '../types.js'
 import { upsertTimeEntries } from '../db.js'
-import { requireDeviceAuth, AuthenticatedRequest } from '../middleware/auth.js'
+import { requireAuth, AuthenticatedRequest } from '../middleware/auth.js'
 
 export const syncRouter = Router()
 
 /**
  * Accepts a batch of closed time entries with nested activity segments from an authenticated device.
  */
-syncRouter.post('/push', requireDeviceAuth, async (req: AuthenticatedRequest, res: Response): Promise<void> => {
+syncRouter.post('/push', requireAuth, async (req: AuthenticatedRequest, res: Response): Promise<void> => {
   const parseResult = SyncPushSchema.safeParse(req.body)
   if (!parseResult.success) {
     res.status(400).json({
@@ -23,9 +23,10 @@ syncRouter.post('/push', requireDeviceAuth, async (req: AuthenticatedRequest, re
 
   const { entries } = parseResult.data
   const deviceId = req.device!.id
+  const userId = req.user?.id ?? req.device?.user_id ?? null
 
   try {
-    const result = await upsertTimeEntries(deviceId, entries)
+    const result = await upsertTimeEntries(deviceId, entries, userId)
     res.json({
       success: true,
       accepted_ids: result.accepted_ids,

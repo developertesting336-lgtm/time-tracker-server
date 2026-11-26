@@ -24,8 +24,13 @@ describe('Time Tracker Backend Server', () => {
     expect(typeof res.body.timestamp).toBe('string')
   })
 
-  it('GET /api/projects returns seeded default projects', async () => {
-    const res = await request(app).get('/api/projects')
+  it('GET /api/projects returns seeded default projects when authenticated', async () => {
+    const reg = await request(app)
+      .post('/api/auth/register-device')
+      .send({ device_name: 'Projects Test Device' })
+    const res = await request(app)
+      .get('/api/projects')
+      .set('Authorization', `Bearer ${reg.body.token}`)
     expect(res.status).toBe(200)
     expect(Array.isArray(res.body.projects)).toBe(true)
     expect(res.body.projects.length).toBeGreaterThanOrEqual(3)
@@ -163,7 +168,9 @@ describe('Time Tracker Backend Server', () => {
       expect(pushRes.body.rejected).toHaveLength(0)
 
       // Verification endpoint GET /api/entries
-      const entriesRes = await request(app).get('/api/entries')
+      const entriesRes = await request(app)
+        .get('/api/entries')
+        .set('Authorization', `Bearer ${validToken}`)
       expect(entriesRes.status).toBe(200)
       expect(entriesRes.body.total).toBeGreaterThanOrEqual(1)
 

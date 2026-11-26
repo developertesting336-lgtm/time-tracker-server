@@ -385,4 +385,94 @@ describe('PostgreSQL Migrations (real Postgres)', () => {
     expect(legacyEnabled.status).toBe(201)
     delete process.env.ALLOW_LEGACY_DEVICE_AUTH
   }, 30_000)
+
+  it('protects entries/projects, attaches user_id on push, and scopes entries by role', async () => {
+    const app = createApp()
+    const pool = getPool()!
+    const password = 'Role-Scope-Test-Password-123!'
+    const pwHash = await hashPassword(password)
+
+    await pool.query(
+      `INSERT INTO users (email, name, password_hash, role) VALUES ($1, $2, $3, $4), ($5, $6, $7, $8)`,
+      [
+        'emp1@test.local',
+        'Employee One',
+        pwHash,
+        'employee',
+        'admin1@test.local',
+        'Admin One',
+        pwHash,
+        'admin'
+      ]
+    )
+
+    // Unauthenticated -> 401
+    expect((await request(app).get('/api/entries')).status).toBe(401)
+    expect((await request(app).get('/api/projects')).status).toBe(401)
+
+    const empLogin = await request(app).post('/api/auth/login').send({
+      email: 'emp1@test.local',
+      password,
+      device: { name: 'EmpPC' }
+    })
+    const adminLogin = await request(app).post('/api/auth/login').send({
+      email: 'admin1@test.local',
+      password,
+      device: { name: 'AdminPC' }
+    })
+    expect(empLogin.status).toBe(200)
+    expect(adminLogin.status).toBe(200)
+
+    const empEntryId = crypto.randomUUID()
+    const adminEntryId = crypto.randomUUID()
+    const baseEntry = {
+      project_id: 'proj_internal',
+      started_at: '2026-11-26T09:00:00.000Z',
+      ended_at: '2026-11-26T09:05:00.000Z',
+      duration_ms: 300_000,
+      accumulated_ms: 300_000,
+      status: 'stopped',
+      updated_at: '2026-11-26T09:05:01.000Z',
+      activity_segments: []
+    }
+
+    const empPush = await request(app)
+      .post('/api/sync/push')
+      .set('Authorization', `Bearer ${empLogin.body.access_token}`)
+      .send({ entries: [{ ...baseEntry, id: empEntryId }] })
+    expect(empPush.status).toBe(200)
+    expect(empPush.body.accepted_ids).toEqual([empEntryId])
+
+    const adminPush = await request(app)
+      .post('/api/sync/push')
+      .set('Authorization', `Bearer ${adminLogin.body.access_token}`)
+      .send({ entries: [{ ...baseEntry, id: adminEntryId }] })
+    expect(adminPush.status).toBe(200)
+    expect(adminPush.body.accepted_ids).toEqual([adminEntryId])
+
+    // Verify user_id attached in DB
+    const dbEntry = await pool.query<{ user_id: string }>(
+      'SELECT user_id FROM time_entries WHERE id = $1',
+      [empEntryId]
+    )
+    expect(dbEntry.rows[0].user_id).toBe(empLogin.body.user.id)
+
+    // Employee sees only own entry
+    const empEntries = await request(app)
+      .get('/api/entries')
+      .set('Authorization', `Bearer ${empLogin.body.access_token}`)
+    expect(empEntries.status).toBe(200)
+    const empIds = empEntries.body.entries.map((e: any) => e.id)
+    expect(empIds).toContain(empEntryId)
+    expect(empIds).not.toContain(adminEntryId)
+
+    // Admin sees both
+    const adminEntries = await request(app)
+      .get('/api/entries')
+      .set('Authorization', `Bearer ${adminLogin.body.access_token}`)
+    expect(adminEntries.status).toBe(200)
+    const adminIds = adminEntries.body.entries.map((e: any) => e.id)
+    expect(adminIds).toContain(empEntryId)
+    expect(adminIds).toContain(adminEntryId)
+  }, 30_000)
 })

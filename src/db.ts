@@ -395,7 +395,8 @@ export async function touchDevice(deviceId: string): Promise<void> {
  */
 export async function upsertTimeEntries(
   deviceId: string,
-  entries: TimeEntryWire[]
+  entries: TimeEntryWire[],
+  userId: string | null = null
 ): Promise<{ accepted_ids: string[]; rejected: Array<{ id: string; error: string }> }> {
   const accepted_ids: string[] = []
   const rejected: Array<{ id: string; error: string }> = []
@@ -449,11 +450,12 @@ export async function upsertTimeEntries(
         // Upsert time_entry with updated_at guard
         await client.query(
           `INSERT INTO time_entries (
-            id, device_id, project_id, started_at, ended_at,
+            id, device_id, user_id, project_id, started_at, ended_at,
             duration_ms, accumulated_ms, status, pause_reason,
             idle_seconds, updated_at
-          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
           ON CONFLICT (id) DO UPDATE SET
+            user_id = COALESCE(EXCLUDED.user_id, time_entries.user_id),
             project_id = EXCLUDED.project_id,
             started_at = EXCLUDED.started_at,
             ended_at = EXCLUDED.ended_at,
@@ -467,6 +469,7 @@ export async function upsertTimeEntries(
           [
             entry.id,
             deviceId,
+            userId,
             entry.project_id || null,
             entry.started_at,
             entry.ended_at,
@@ -522,10 +525,14 @@ export async function upsertTimeEntries(
 /**
  * Returns all time entries with their activity segments for verification (GET /api/entries).
  */
-export async function getAllEntries(limit = 100): Promise<any[]> {
+export async function getAllEntries(
+  limit = 100,
+  scope?: { userId?: string; deviceId?: string }
+): Promise<any[]> {
   if (useMemoryFallback || !pool) {
     const list: any[] = []
-    for (const { entry } of memEntries.values()) {
+    for (const { entry, deviceId } of memEntries.values()) {
+      if (scope?.deviceId && deviceId !== scope.deviceId) continue
       const segs = Array.from(memSegments.values()).filter((s) => s.entry_id === entry.id)
       list.push({
         ...entry,
@@ -536,15 +543,26 @@ export async function getAllEntries(limit = 100): Promise<any[]> {
     return list
   }
 
+  let whereClause = ''
+  const params: unknown[] = [limit]
+  if (scope?.userId) {
+    params.push(scope.userId)
+    whereClause = 'WHERE t.user_id = $2'
+  } else if (scope?.deviceId) {
+    params.push(scope.deviceId)
+    whereClause = 'WHERE t.device_id = $2'
+  }
+
   const entriesRes = await pool.query(
-    `SELECT t.id, t.device_id, t.project_id, p.name AS project_name,
+    `SELECT t.id, t.device_id, t.user_id, t.project_id, p.name AS project_name,
             t.started_at, t.ended_at, t.duration_ms, t.accumulated_ms,
             t.status, t.pause_reason, t.idle_seconds, t.created_at, t.updated_at
      FROM time_entries t
      LEFT JOIN projects p ON p.id = t.project_id
+     ${whereClause}
      ORDER BY t.started_at DESC
      LIMIT $1`,
-    [limit]
+    params
   )
 
   const entries = entriesRes.rows

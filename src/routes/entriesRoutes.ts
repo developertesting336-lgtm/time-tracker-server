@@ -1,19 +1,31 @@
 // server/src/routes/entriesRoutes.ts
 // Verification and read endpoints for synced entries and projects.
 
-import { Router, Request, Response } from 'express'
+import { Router, Response } from 'express'
 import { getAllEntries, getAllProjects } from '../db.js'
+import { AuthenticatedRequest, requireAuth } from '../middleware/auth.js'
 
 export const entriesRouter = Router()
 
 /**
  * Verification endpoint: returns stored entries with their activity segments.
- * Can be queried directly with curl or a browser.
+ * Scoped by user role (admin sees all; employee/manager see own; legacy device sees device entries).
  */
-entriesRouter.get('/entries', async (req: Request, res: Response): Promise<void> => {
+entriesRouter.get('/entries', requireAuth, async (req: AuthenticatedRequest, res: Response): Promise<void> => {
   try {
     const limit = req.query.limit ? parseInt(req.query.limit as string, 10) : 100
-    const entries = await getAllEntries(isNaN(limit) ? 100 : limit)
+    const safeLimit = isNaN(limit) ? 100 : limit
+
+    let scope: { userId?: string; deviceId?: string } | undefined
+    if (req.user) {
+      if (req.user.role !== 'admin') {
+        scope = { userId: req.user.id }
+      }
+    } else if (req.device?.id) {
+      scope = { deviceId: req.device.id }
+    }
+
+    const entries = await getAllEntries(safeLimit, scope)
     res.json({
       total: entries.length,
       entries
@@ -27,7 +39,7 @@ entriesRouter.get('/entries', async (req: Request, res: Response): Promise<void>
 /**
  * Returns list of projects available on the server.
  */
-entriesRouter.get('/projects', async (_req: Request, res: Response): Promise<void> => {
+entriesRouter.get('/projects', requireAuth, async (_req: AuthenticatedRequest, res: Response): Promise<void> => {
   try {
     const projects = await getAllProjects()
     res.json({ projects })
