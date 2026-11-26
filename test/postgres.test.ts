@@ -733,4 +733,120 @@ describe('PostgreSQL Migrations (real Postgres)', () => {
     expect(Number(personalCheck.rows[0].u_count)).toBe(5)
     expect(Number(personalCheck.rows[0].p_count)).toBe(5)
   }, 45_000)
+
+  it('enforces project/member RBAC, Personal project isolation, last-manager rule, and archive filtering', async () => {
+    const app = createApp()
+    const pw = 'Project-Rbac-Test-Password-123!'
+    await seedDevUsers(pw)
+
+    const adminLogin = await request(app).post('/api/auth/login').send({
+      email: 'admin@test.local',
+      password: pw,
+      device: { name: 'A' }
+    })
+    const mgrLogin = await request(app).post('/api/auth/login').send({
+      email: 'manager@test.local',
+      password: pw,
+      device: { name: 'M' }
+    })
+    const empLogin = await request(app).post('/api/auth/login').send({
+      email: 'employee@test.local',
+      password: pw,
+      device: { name: 'E' }
+    })
+
+    // Employee gets 403 on write endpoints
+    const empCreate = await request(app)
+      .post('/api/projects')
+      .set('Authorization', `Bearer ${empLogin.body.access_token}`)
+      .send({ name: 'Emp Project' })
+    expect(empCreate.status).toBe(403)
+
+    // Manager creates a project (creator auto-added as manager)
+    const mgrCreate = await request(app)
+      .post('/api/projects')
+      .set('Authorization', `Bearer ${mgrLogin.body.access_token}`)
+      .send({ name: 'Alpha Project' })
+    expect(mgrCreate.status).toBe(201)
+    const alphaId = mgrCreate.body.project.id as string
+    expect(alphaId.startsWith('proj_')).toBe(true)
+
+    // Duplicate non-archived project name (case-insensitive) -> 409
+    const dupCreate = await request(app)
+      .post('/api/projects')
+      .set('Authorization', `Bearer ${adminLogin.body.access_token}`)
+      .send({ name: 'alpha project' })
+    expect(dupCreate.status).toBe(409)
+
+    // Admin creates a second project without adding manager@test.local
+    const adminCreate = await request(app)
+      .post('/api/projects')
+      .set('Authorization', `Bearer ${adminLogin.body.access_token}`)
+      .send({ name: 'Beta Project' })
+    expect(adminCreate.status).toBe(201)
+    const betaId = adminCreate.body.project.id as string
+
+    // Manager cannot manage Beta Project (not a project manager of Beta)
+    const mgrPatchBeta = await request(app)
+      .patch(`/api/projects/${betaId}`)
+      .set('Authorization', `Bearer ${mgrLogin.body.access_token}`)
+      .send({ name: 'Hijacked' })
+    expect(mgrPatchBeta.status).toBe(403)
+
+    // Manager adds employee to Alpha as member (trying role_in_project='manager' for employee -> 400)
+    const addEmpAsMgr = await request(app)
+      .post(`/api/projects/${alphaId}/members`)
+      .set('Authorization', `Bearer ${mgrLogin.body.access_token}`)
+      .send({ user_id: empLogin.body.user.id, role_in_project: 'manager' })
+    expect(addEmpAsMgr.status).toBe(400)
+
+    const addEmp = await request(app)
+      .post(`/api/projects/${alphaId}/members`)
+      .set('Authorization', `Bearer ${mgrLogin.body.access_token}`)
+      .send({ user_id: empLogin.body.user.id, role_in_project: 'member' })
+    expect(addEmp.status).toBe(201)
+
+    // Employee /mine shows Personal first, then Alpha (and NOT Beta, NOT other users' Personal)
+    const empMine = await request(app)
+      .get('/api/projects/mine')
+      .set('Authorization', `Bearer ${empLogin.body.access_token}`)
+    expect(empMine.status).toBe(200)
+    expect(empMine.body.projects[0].is_personal).toBe(true)
+    expect(empMine.body.projects[0].id).toBe(`personal_${empLogin.body.user.id}`)
+    const empProjIds = empMine.body.projects.map((p: any) => p.id)
+    expect(empProjIds).toContain(alphaId)
+    expect(empProjIds).not.toContain(betaId)
+    expect(empProjIds).not.toContain(`personal_${mgrLogin.body.user.id}`)
+
+    // Manager cannot remove the last project manager (themselves) -> 400
+    const removeLastMgr = await request(app)
+      .delete(`/api/projects/${alphaId}/members/${mgrLogin.body.user.id}`)
+      .set('Authorization', `Bearer ${mgrLogin.body.access_token}`)
+    expect(removeLastMgr.status).toBe(400)
+
+    // Personal projects cannot be modified/archived -> 400
+    const patchPersonal = await request(app)
+      .patch(`/api/projects/personal_${empLogin.body.user.id}`)
+      .set('Authorization', `Bearer ${adminLogin.body.access_token}`)
+      .send({ archived: true })
+    expect(patchPersonal.status).toBe(400)
+
+    // Archive Alpha -> excluded from /mine by default, included with ?include_archived=true
+    const archiveAlpha = await request(app)
+      .patch(`/api/projects/${alphaId}`)
+      .set('Authorization', `Bearer ${mgrLogin.body.access_token}`)
+      .send({ archived: true })
+    expect(archiveAlpha.status).toBe(200)
+    expect(archiveAlpha.body.project.archived).toBe(true)
+
+    const empMineAfterArchive = await request(app)
+      .get('/api/projects/mine')
+      .set('Authorization', `Bearer ${empLogin.body.access_token}`)
+    expect(empMineAfterArchive.body.projects.map((p: any) => p.id)).not.toContain(alphaId)
+
+    const empMineInclArchived = await request(app)
+      .get('/api/projects/mine?include_archived=true')
+      .set('Authorization', `Bearer ${empLogin.body.access_token}`)
+    expect(empMineInclArchived.body.projects.map((p: any) => p.id)).toContain(alphaId)
+  }, 45_000)
 })

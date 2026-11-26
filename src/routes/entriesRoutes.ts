@@ -2,7 +2,7 @@
 // Verification and read endpoints for synced entries and projects.
 
 import { Router, Response } from 'express'
-import { getAllEntries, getAllProjects } from '../db.js'
+import { getAllEntries } from '../db.js'
 import { AuthenticatedRequest, requireAuth } from '../middleware/auth.js'
 
 export const entriesRouter = Router()
@@ -33,18 +33,5 @@ entriesRouter.get('/entries', requireAuth, async (req: AuthenticatedRequest, res
   } catch (err) {
     console.error('[entriesRoutes] Error getting entries:', err)
     res.status(500).json({ error: 'Failed to retrieve entries' })
-  }
-})
-
-/**
- * Returns list of projects available on the server.
- */
-entriesRouter.get('/projects', requireAuth, async (_req: AuthenticatedRequest, res: Response): Promise<void> => {
-  try {
-    const projects = await getAllProjects()
-    res.json({ projects })
-  } catch (err) {
-    console.error('[entriesRoutes] Error getting projects:', err)
-    res.status(500).json({ error: 'Failed to retrieve projects' })
   }
 })

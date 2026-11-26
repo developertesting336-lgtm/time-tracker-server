@@ -734,6 +734,238 @@ export async function resetUserPassword(userId: string, newPasswordHash: string)
   }
 }
 
+export interface UserProjectItem {
+  id: string
+  name: string
+  is_personal: boolean
+  archived: boolean
+  my_role: string | null
+  updated_at: Date
+}
+
+export async function getProjectsForUser(
+  userId: string,
+  includeArchived: boolean = false
+): Promise<UserProjectItem[]> {
+  if (!pool) return []
+  const archivedFilter = includeArchived ? '' : 'AND p.archived_at IS NULL'
+  const res = await pool.query<UserProjectItem>(
+    `SELECT p.id, p.name, p.is_personal, (p.archived_at IS NOT NULL) AS archived,
+            CASE WHEN p.is_personal THEN 'owner' ELSE pm.role_in_project END AS my_role,
+            p.updated_at
+     FROM projects p
+     LEFT JOIN project_members pm ON pm.project_id = p.id AND pm.user_id = $1
+     WHERE (p.is_personal = true AND p.owner_id = $1)
+        OR (p.is_personal = false AND pm.user_id IS NOT NULL ${archivedFilter})
+     ORDER BY p.is_personal DESC, p.name ASC`,
+    [userId]
+  )
+  return res.rows
+}
+
+export async function getAllProjectsForAdmin(): Promise<UserProjectItem[]> {
+  if (!pool) return []
+  const res = await pool.query<UserProjectItem>(
+    `SELECT id, name, is_personal, (archived_at IS NOT NULL) AS archived,
+            NULL::text AS my_role, updated_at
+     FROM projects
+     ORDER BY is_personal DESC, name ASC`
+  )
+  return res.rows
+}
+
+export async function getProjectById(projectId: string): Promise<{
+  id: string
+  name: string
+  owner_id: string | null
+  is_personal: boolean
+  archived_at: Date | null
+  created_by: string | null
+  updated_at: Date
+} | null> {
+  if (!pool) return null
+  const res = await pool.query(
+    `SELECT id, name, owner_id, is_personal, archived_at, created_by, updated_at
+     FROM projects WHERE id = $1 LIMIT 1`,
+    [projectId]
+  )
+  return res.rows[0] || null
+}
+
+export async function getProjectMemberRole(
+  projectId: string,
+  userId: string
+): Promise<'member' | 'manager' | null> {
+  if (!pool) return null
+  const res = await pool.query<{ role_in_project: 'member' | 'manager' }>(
+    `SELECT role_in_project FROM project_members WHERE project_id = $1 AND user_id = $2 LIMIT 1`,
+    [projectId, userId]
+  )
+  return res.rows[0]?.role_in_project ?? null
+}
+
+export async function isProjectNameTaken(name: string, excludeProjectId?: string): Promise<boolean> {
+  if (!pool) return false
+  const res = await pool.query<{ id: string }>(
+    `SELECT id FROM projects
+     WHERE is_personal = false AND archived_at IS NULL AND lower(name) = lower($1)
+       AND ($2::varchar IS NULL OR id <> $2)
+     LIMIT 1`,
+    [name.trim(), excludeProjectId ?? null]
+  )
+  return res.rows.length > 0
+}
+
+export async function createProjectWithManager(name: string, creatorUserId: string) {
+  if (!pool) throw new Error('PostgreSQL is required')
+  const id = `proj_${crypto.randomUUID()}`
+  const client = await pool.connect()
+  try {
+    await client.query('BEGIN')
+    const projRes = await client.query(
+      `INSERT INTO projects (id, name, is_personal, created_by, updated_at)
+       VALUES ($1, $2, false, $3, NOW())
+       RETURNING id, name, is_personal, (archived_at IS NOT NULL) AS archived, updated_at`,
+      [id, name.trim(), creatorUserId]
+    )
+    await client.query(
+      `INSERT INTO project_members (project_id, user_id, role_in_project, added_by)
+       VALUES ($1, $2, 'manager', $2)`,
+      [id, creatorUserId]
+    )
+    await client.query('COMMIT')
+    return { ...projRes.rows[0], my_role: 'manager' }
+  } catch (err) {
+    try {
+      await client.query('ROLLBACK')
+    } catch {
+      // ignore
+    }
+    throw err
+  } finally {
+    client.release()
+  }
+}
+
+export async function updateProjectById(
+  projectId: string,
+  updates: { name?: string; archived?: boolean }
+) {
+  if (!pool) throw new Error('PostgreSQL is required')
+  const archivedClause =
+    updates.archived === true
+      ? 'archived_at = NOW()'
+      : updates.archived === false
+        ? 'archived_at = NULL'
+        : 'archived_at = archived_at'
+
+  const res = await pool.query(
+    `UPDATE projects
+     SET name = COALESCE($2, name),
+         ${archivedClause},
+         updated_at = NOW()
+     WHERE id = $1
+     RETURNING id, name, is_personal, (archived_at IS NOT NULL) AS archived, updated_at`,
+    [projectId, updates.name?.trim() ?? null]
+  )
+  return res.rows[0] || null
+}
+
+export async function listProjectMembers(projectId: string) {
+  if (!pool) return []
+  const res = await pool.query(
+    `SELECT pm.project_id, pm.user_id, u.email, u.name, u.role AS global_role,
+            pm.role_in_project, pm.added_by, pm.created_at
+     FROM project_members pm
+     JOIN users u ON u.id = pm.user_id
+     WHERE pm.project_id = $1
+     ORDER BY pm.role_in_project ASC, u.name ASC`,
+    [projectId]
+  )
+  return res.rows
+}
+
+export async function upsertProjectMember(
+  projectId: string,
+  userId: string,
+  roleInProject: 'member' | 'manager',
+  addedBy: string
+) {
+  if (!pool) throw new Error('PostgreSQL is required')
+  const res = await pool.query(
+    `INSERT INTO project_members (project_id, user_id, role_in_project, added_by)
+     VALUES ($1, $2, $3, $4)
+     ON CONFLICT (project_id, user_id) DO UPDATE SET
+       role_in_project = EXCLUDED.role_in_project,
+       added_by = EXCLUDED.added_by
+     RETURNING project_id, user_id, role_in_project, added_by, created_at`,
+    [projectId, userId, roleInProject, addedBy]
+  )
+  return res.rows[0]
+}
+
+export async function removeProjectMember(
+  projectId: string,
+  targetUserId: string,
+  callerIsAdmin: boolean
+): Promise<{ removed: boolean; reason?: 'not_found' | 'last_manager' }> {
+  if (!pool) throw new Error('PostgreSQL is required')
+  const client = await pool.connect()
+  try {
+    await client.query('BEGIN')
+    const targetRes = await client.query<{ role_in_project: string }>(
+      `SELECT role_in_project FROM project_members WHERE project_id = $1 AND user_id = $2 FOR UPDATE`,
+      [projectId, targetUserId]
+    )
+    if (!targetRes.rows[0]) {
+      await client.query('ROLLBACK')
+      return { removed: false, reason: 'not_found' }
+    }
+
+    if (!callerIsAdmin && targetRes.rows[0].role_in_project === 'manager') {
+      const mgrCountRes = await client.query<{ count: string }>(
+        `SELECT COUNT(*) AS count FROM project_members
+         WHERE project_id = $1 AND role_in_project = 'manager'`,
+        [projectId]
+      )
+      if (Number(mgrCountRes.rows[0].count) <= 1) {
+        await client.query('ROLLBACK')
+        return { removed: false, reason: 'last_manager' }
+      }
+    }
+
+    await client.query(
+      `DELETE FROM project_members WHERE project_id = $1 AND user_id = $2`,
+      [projectId, targetUserId]
+    )
+    await client.query('COMMIT')
+    return { removed: true }
+  } catch (err) {
+    try {
+      await client.query('ROLLBACK')
+    } catch {
+      // ignore
+    }
+    throw err
+  } finally {
+    client.release()
+  }
+}
+
+export async function getFlaggedEntriesForProject(projectId: string) {
+  if (!pool) return []
+  const res = await pool.query(
+    `SELECT t.id, t.user_id, u.name AS user_name, t.started_at, t.duration_ms,
+            t.flag_reason, t.original_project_id
+     FROM time_entries t
+     LEFT JOIN users u ON u.id = t.user_id
+     WHERE t.project_id = $1 AND t.flag_reason IS NOT NULL
+     ORDER BY t.started_at DESC`,
+    [projectId]
+  )
+  return res.rows
+}
+
 export async function revokeDevice(deviceId: string): Promise<boolean> {
   if (!pool) throw new Error('PostgreSQL is required for device revocation')
   const client = await pool.connect()

@@ -96,6 +96,20 @@ export const ResetPasswordSchema = z.object({
 
 export const UuidSchema = z.string().uuid('Invalid UUID')
 
+export const CreateProjectSchema = z.object({
+  name: z.string().trim().min(1, 'Project name is required').max(100, 'Project name must be at most 100 characters')
+})
+
+export const UpdateProjectSchema = z.object({
+  name: z.string().trim().min(1, 'Project name cannot be empty').max(100, 'Project name must be at most 100 characters').optional(),
+  archived: z.boolean().optional()
+})
+
+export const AddProjectMemberSchema = z.object({
+  user_id: z.string().uuid('Invalid user_id'),
+  role_in_project: z.enum(['member', 'manager']).optional().default('member')
+})
+
 export interface UserRecord {
   id: string
   email: string
