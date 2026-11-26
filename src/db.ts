@@ -687,16 +687,39 @@ export async function upsertTimeEntries(
  */
 export async function getAllEntries(
   limit = 100,
-  scope?: { userId?: string; deviceId?: string }
+  scope?: { userId?: string; deviceId?: string },
+  options?: { includeInputBuckets?: boolean }
 ): Promise<any[]> {
+  const includeInputBuckets = Boolean(options?.includeInputBuckets)
+
   if (useMemoryFallback || !pool) {
     const list: any[] = []
     for (const { entry, deviceId } of memEntries.values()) {
       if (scope?.deviceId && deviceId !== scope.deviceId) continue
       const segs = Array.from(memSegments.values()).filter((s) => s.entry_id === entry.id)
+      const buckets = Array.from(memInputBuckets.values()).filter((b) => b.entry_id === entry.id)
+      const input_totals = buckets.reduce(
+        (acc, b) => ({
+          key_count: acc.key_count + (b.key_count || 0),
+          click_count: acc.click_count + (b.click_count || 0),
+          mouse_active_seconds: acc.mouse_active_seconds + (b.mouse_active_seconds || 0)
+        }),
+        { key_count: 0, click_count: 0, mouse_active_seconds: 0 }
+      )
       list.push({
         ...entry,
-        activity_segments: segs
+        activity_segments: segs,
+        input_totals,
+        ...(includeInputBuckets
+          ? {
+              input_buckets: buckets.map((b) => ({
+                bucket_start: b.bucket_start,
+                key_count: b.key_count,
+                click_count: b.click_count,
+                mouse_active_seconds: b.mouse_active_seconds
+              }))
+            }
+          : {})
       })
       if (list.length >= limit) break
     }
@@ -747,9 +770,70 @@ export async function getAllEntries(
     segmentsByEntry.get(seg.entry_id)!.push(seg)
   }
 
+  const totalsRes = await pool.query<{
+    entry_id: string
+    key_count: number
+    click_count: number
+    mouse_active_seconds: number
+  }>(
+    `SELECT entry_id,
+            COALESCE(SUM(key_count), 0)::int AS key_count,
+            COALESCE(SUM(click_count), 0)::int AS click_count,
+            COALESCE(SUM(mouse_active_seconds), 0)::int AS mouse_active_seconds
+     FROM input_buckets
+     WHERE entry_id = ANY($1::uuid[])
+     GROUP BY entry_id`,
+    [entryIds]
+  )
+  const totalsByEntry = new Map<
+    string,
+    { key_count: number; click_count: number; mouse_active_seconds: number }
+  >()
+  for (const row of totalsRes.rows) {
+    totalsByEntry.set(row.entry_id, {
+      key_count: row.key_count,
+      click_count: row.click_count,
+      mouse_active_seconds: row.mouse_active_seconds
+    })
+  }
+
+  const bucketsByEntry = new Map<string, any[]>()
+  if (includeInputBuckets) {
+    const bucketsRes = await pool.query<{
+      entry_id: string
+      bucket_start: Date
+      key_count: number
+      click_count: number
+      mouse_active_seconds: number
+    }>(
+      `SELECT entry_id, bucket_start, key_count, click_count, mouse_active_seconds
+       FROM input_buckets
+       WHERE entry_id = ANY($1::uuid[])
+       ORDER BY bucket_start ASC`,
+      [entryIds]
+    )
+    for (const b of bucketsRes.rows) {
+      if (!bucketsByEntry.has(b.entry_id)) {
+        bucketsByEntry.set(b.entry_id, [])
+      }
+      bucketsByEntry.get(b.entry_id)!.push({
+        bucket_start: b.bucket_start,
+        key_count: b.key_count,
+        click_count: b.click_count,
+        mouse_active_seconds: b.mouse_active_seconds
+      })
+    }
+  }
+
   return entries.map((e) => ({
     ...e,
-    activity_segments: segmentsByEntry.get(e.id) || []
+    activity_segments: segmentsByEntry.get(e.id) || [],
+    input_totals: totalsByEntry.get(e.id) || {
+      key_count: 0,
+      click_count: 0,
+      mouse_active_seconds: 0
+    },
+    ...(includeInputBuckets ? { input_buckets: bucketsByEntry.get(e.id) || [] } : {})
   }))
 }
 

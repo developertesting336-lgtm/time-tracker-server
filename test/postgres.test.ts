@@ -1228,5 +1228,39 @@ describe('PostgreSQL Migrations (real Postgres)', () => {
     expect(legacyRes.status).toBe(200)
     expect(legacyRes.body.accepted_input_bucket_ids).toEqual([])
     delete process.env.ALLOW_LEGACY_DEVICE_AUTH
+
+    // 6. GET /api/entries returns input_totals (zeros if none) and optional ?include=input_buckets, scoped by user
+    const emp1EntriesRes = await request(app)
+      .get('/api/entries')
+      .set('Authorization', `Bearer ${tok1}`)
+    expect(emp1EntriesRes.status).toBe(200)
+    const emp1OpenEntry = emp1EntriesRes.body.entries.find((e: any) => e.id === openEntryId)
+    expect(emp1OpenEntry.input_totals).toEqual({
+      key_count: 50,
+      click_count: 15,
+      mouse_active_seconds: 58
+    })
+    expect(emp1OpenEntry.input_buckets).toBeUndefined()
+
+    const emp1IncludeRes = await request(app)
+      .get('/api/entries?include=input_buckets')
+      .set('Authorization', `Bearer ${tok1}`)
+    expect(emp1IncludeRes.status).toBe(200)
+    const emp1WithBuckets = emp1IncludeRes.body.entries.find((e: any) => e.id === openEntryId)
+    expect(emp1WithBuckets.input_buckets).toHaveLength(1)
+    expect(emp1WithBuckets.input_buckets[0].key_count).toBe(50)
+
+    // Emp2 cannot see Emp1's entries or buckets
+    const emp2IncludeRes = await request(app)
+      .get('/api/entries?include=input_buckets')
+      .set('Authorization', `Bearer ${tok2}`)
+    expect(emp2IncludeRes.status).toBe(200)
+    expect(emp2IncludeRes.body.entries.map((e: any) => e.id)).toEqual([emp2EntryId])
+    expect(emp2IncludeRes.body.entries[0].input_totals).toEqual({
+      key_count: 0,
+      click_count: 0,
+      mouse_active_seconds: 0
+    })
+    expect(emp2IncludeRes.body.entries[0].input_buckets).toEqual([])
   }, 45_000)
 })

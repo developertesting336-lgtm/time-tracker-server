@@ -25,7 +25,13 @@ entriesRouter.get('/entries', requireAuth, async (req: AuthenticatedRequest, res
       scope = { deviceId: req.device.id }
     }
 
-    const entries = await getAllEntries(safeLimit, scope)
+    const includeParam = typeof req.query.include === 'string' ? req.query.include : ''
+    const includeInputBuckets = includeParam
+      .split(',')
+      .map((s) => s.trim())
+      .includes('input_buckets')
+
+    const entries = await getAllEntries(safeLimit, scope, { includeInputBuckets })
     res.json({
       total: entries.length,
       entries
