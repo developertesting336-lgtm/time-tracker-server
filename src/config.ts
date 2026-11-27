@@ -44,3 +44,12 @@ export function getRefreshTokenTtlDays(): number {
   const parsed = raw ? parseInt(raw, 10) : 30
   return Number.isFinite(parsed) && parsed > 0 ? parsed : 30
 }
+
+export function getWebOrigins(): string[] {
+  const raw = process.env.WEB_ORIGINS
+  if (!raw) return []
+  return raw
+    .split(',')
+    .map((o) => o.trim())
+    .filter((o) => o.length > 0 && o !== '*')
+}

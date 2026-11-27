@@ -3,6 +3,7 @@
 
 import express, { Express } from 'express'
 import cors from 'cors'
+import { getWebOrigins } from './config.js'
 import { authRouter } from './routes/authRoutes.js'
 import { syncRouter } from './routes/syncRoutes.js'
 import { entriesRouter } from './routes/entriesRoutes.js'
@@ -13,7 +14,20 @@ import { isUsingMemoryFallback } from './db.js'
 export function createApp(): Express {
   const app = express()
 
-  app.use(cors())
+  app.use(
+    cors({
+      origin: (origin, callback) => {
+        // Desktop / non-browser requests omit Origin
+        if (!origin) {
+          callback(null, true)
+          return
+        }
+        const allowedOrigins = getWebOrigins()
+        callback(null, allowedOrigins.includes(origin))
+      },
+      credentials: true
+    })
+  )
   app.use(express.json({ limit: '10mb' }))
 
   // Health check endpoint
