@@ -12,6 +12,11 @@ import { createApp } from '../src/app.js'
 import { hashPassword } from '../src/services/authService.js'
 import { seedDevUsers } from '../scripts/seed-dev.js'
 import {
+  InMemoryScreenshotStorage,
+  setScreenshotStorageForTest
+} from '../src/services/screenshotStorage.js'
+import { purgeExpiredScreenshots } from '../src/services/screenshotsService.js'
+import {
   initDb,
   getPool,
   isUsingMemoryFallback,
@@ -1586,5 +1591,312 @@ describe('PostgreSQL Migrations (real Postgres)', () => {
       .set('Authorization', `Bearer ${adminTok}`)
     expect(byDayRes.status).toBe(200)
     expect(byDayRes.body.items.map((d: any) => d.date)).toEqual(['2026-11-20', '2026-11-21'])
+  }, 45_000)
+
+  it('supports screenshots lifecycle (settings, consent, upload validation, idempotency, scoping, signed URL log, delete, purge, deactivation cascade)', async () => {
+    const fakeStorage = new InMemoryScreenshotStorage()
+    setScreenshotStorageForTest(fakeStorage)
+    const app = createApp()
+    const pool = getPool()!
+
+    const adminEmail = 'ss-admin@example.com'
+    const mgrEmail = 'ss-mgr@example.com'
+    const emp1Email = 'ss-emp1@example.com'
+    const emp2Email = 'ss-emp2@example.com'
+    const pass = 'ScreenshotPass123!'
+    const hash = await hashPassword(pass)
+
+    await pool.query(
+      `INSERT INTO users (email, name, password_hash, role, must_change_password)
+       VALUES
+         ($1, 'SS Admin', $5, 'admin', false),
+         ($2, 'SS Manager', $5, 'manager', false),
+         ($3, 'SS Emp1', $5, 'employee', false),
+         ($4, 'SS Emp2', $5, 'employee', false)`,
+      [adminEmail, mgrEmail, emp1Email, emp2Email, hash]
+    )
+
+    const [adminL, mgrL, emp1L, emp2L] = await Promise.all([
+      request(app).post('/api/auth/login').send({
+        email: adminEmail,
+        password: pass,
+        device: { name: 'A', platform: 'win32', hostname: 'a' }
+      }),
+      request(app).post('/api/auth/login').send({
+        email: mgrEmail,
+        password: pass,
+        device: { name: 'M', platform: 'win32', hostname: 'm' }
+      }),
+      request(app).post('/api/auth/login').send({
+        email: emp1Email,
+        password: pass,
+        device: { name: 'E1', platform: 'win32', hostname: 'e1' }
+      }),
+      request(app).post('/api/auth/login').send({
+        email: emp2Email,
+        password: pass,
+        device: { name: 'E2', platform: 'win32', hostname: 'e2' }
+      })
+    ])
+
+    const adminTok = adminL.body.access_token as string
+    const mgrTok = mgrL.body.access_token as string
+    const emp1Tok = emp1L.body.access_token as string
+    const emp2Tok = emp2L.body.access_token as string
+    const emp1Id = emp1L.body.user.id as string
+    const emp2Id = emp2L.body.user.id as string
+
+    // Manager manages a project with emp1, NOT emp2
+    const projRes = await request(app)
+      .post('/api/projects')
+      .set('Authorization', `Bearer ${adminTok}`)
+      .send({ name: 'SS Managed Project' })
+    const projId = projRes.body.project.id as string
+    await request(app)
+      .post(`/api/projects/${projId}/members`)
+      .set('Authorization', `Bearer ${adminTok}`)
+      .send({ user_id: mgrL.body.user.id, role_in_project: 'manager' })
+    await request(app)
+      .post(`/api/projects/${projId}/members`)
+      .set('Authorization', `Bearer ${adminTok}`)
+      .send({ user_id: emp1Id, role_in_project: 'member' })
+
+    // 1. Settings default off
+    const defaultSettings = await request(app)
+      .get('/api/screenshots/settings')
+      .set('Authorization', `Bearer ${emp1Tok}`)
+    expect(defaultSettings.status).toBe(200)
+    expect(defaultSettings.body).toEqual({
+      enabled: false,
+      interval_minutes: 10,
+      consent_version_required: 1,
+      consent_accepted: false
+    })
+
+    // 2. Manager cannot change settings (403); admin can
+    const mgrSet = await request(app)
+      .put(`/api/admin/users/${emp1Id}/screenshot-settings`)
+      .set('Authorization', `Bearer ${mgrTok}`)
+      .send({ enabled: true, interval_minutes: 5 })
+    expect(mgrSet.status).toBe(403)
+
+    const adminSet = await request(app)
+      .put(`/api/admin/users/${emp1Id}/screenshot-settings`)
+      .set('Authorization', `Bearer ${adminTok}`)
+      .send({ enabled: true, interval_minutes: 5 })
+    expect(adminSet.status).toBe(200)
+    expect(adminSet.body.settings.enabled).toBe(true)
+
+    await request(app)
+      .put(`/api/admin/users/${emp2Id}/screenshot-settings`)
+      .set('Authorization', `Bearer ${adminTok}`)
+      .send({ enabled: true, interval_minutes: 10 })
+
+    // Create open and stopped entries for emp1 and open entry for emp2
+    const emp1OpenEntry = crypto.randomUUID()
+    const emp1StoppedEntry = crypto.randomUUID()
+    const emp2OpenEntry = crypto.randomUUID()
+    const nowIso = new Date().toISOString()
+    const startedIso = new Date(Date.now() - 120_000).toISOString()
+
+    await request(app)
+      .post('/api/sync/push')
+      .set('Authorization', `Bearer ${emp1Tok}`)
+      .send({
+        entries: [
+          {
+            id: emp1OpenEntry,
+            project_id: projId,
+            started_at: startedIso,
+            ended_at: null,
+            duration_ms: 0,
+            status: 'running',
+            updated_at: nowIso,
+            activity_segments: []
+          },
+          {
+            id: emp1StoppedEntry,
+            project_id: projId,
+            started_at: startedIso,
+            ended_at: nowIso,
+            duration_ms: 120_000,
+            status: 'stopped',
+            updated_at: nowIso,
+            activity_segments: []
+          }
+        ]
+      })
+
+    await request(app)
+      .post('/api/sync/push')
+      .set('Authorization', `Bearer ${emp2Tok}`)
+      .send({
+        entries: [
+          {
+            id: emp2OpenEntry,
+            project_id: `personal_${emp2Id}`,
+            started_at: startedIso,
+            ended_at: null,
+            duration_ms: 0,
+            status: 'running',
+            updated_at: nowIso,
+            activity_segments: []
+          }
+        ]
+      })
+
+    const fakeJpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46])
+    const ss1Id = crypto.randomUUID()
+
+    // 3. Consent required before upload
+    const noConsentRes = await request(app)
+      .post(`/api/screenshots/${ss1Id}?entry_id=${emp1OpenEntry}&captured_at=${encodeURIComponent(nowIso)}`)
+      .set('Authorization', `Bearer ${emp1Tok}`)
+      .set('Content-Type', 'image/jpeg')
+      .send(fakeJpeg)
+    expect(noConsentRes.status).toBe(403)
+    expect(noConsentRes.body.error).toBe('consent_required')
+
+    // Accept consent for emp1 and emp2
+    const consentRes = await request(app)
+      .post('/api/screenshots/consent')
+      .set('Authorization', `Bearer ${emp1Tok}`)
+    expect(consentRes.status).toBe(200)
+    expect(consentRes.body.accepted).toBe(true)
+
+    await request(app).post('/api/screenshots/consent').set('Authorization', `Bearer ${emp2Tok}`)
+
+    // 4. Upload happy path
+    const uploadRes = await request(app)
+      .post(`/api/screenshots/${ss1Id}?entry_id=${emp1OpenEntry}&captured_at=${encodeURIComponent(nowIso)}&width=1280&height=720`)
+      .set('Authorization', `Bearer ${emp1Tok}`)
+      .set('Content-Type', 'image/jpeg')
+      .send(fakeJpeg)
+    expect(uploadRes.status).toBe(201)
+    expect(fakeStorage.objects.size).toBe(1)
+
+    // 5. Idempotent re-upload returns 200 and does not store twice
+    const reuploadRes = await request(app)
+      .post(`/api/screenshots/${ss1Id}?entry_id=${emp1OpenEntry}&captured_at=${encodeURIComponent(nowIso)}`)
+      .set('Authorization', `Bearer ${emp1Tok}`)
+      .set('Content-Type', 'image/jpeg')
+      .send(fakeJpeg)
+    expect(reuploadRes.status).toBe(200)
+    expect(reuploadRes.body.deduplicated).toBe(true)
+    expect(fakeStorage.objects.size).toBe(1)
+
+    // 6. Wrong owner entry rejected (403), stopped entry (409), non-JPEG (400), oversize (413)
+    const wrongOwner = await request(app)
+      .post(`/api/screenshots/${crypto.randomUUID()}?entry_id=${emp2OpenEntry}&captured_at=${encodeURIComponent(nowIso)}`)
+      .set('Authorization', `Bearer ${emp1Tok}`)
+      .set('Content-Type', 'image/jpeg')
+      .send(fakeJpeg)
+    expect(wrongOwner.status).toBe(403)
+
+    const stoppedErr = await request(app)
+      .post(`/api/screenshots/${crypto.randomUUID()}?entry_id=${emp1StoppedEntry}&captured_at=${encodeURIComponent(nowIso)}`)
+      .set('Authorization', `Bearer ${emp1Tok}`)
+      .set('Content-Type', 'image/jpeg')
+      .send(fakeJpeg)
+    expect(stoppedErr.status).toBe(409)
+    expect(stoppedErr.body.error).toBe('entry_not_open')
+
+    const nonJpeg = await request(app)
+      .post(`/api/screenshots/${crypto.randomUUID()}?entry_id=${emp1OpenEntry}&captured_at=${encodeURIComponent(nowIso)}`)
+      .set('Authorization', `Bearer ${emp1Tok}`)
+      .set('Content-Type', 'image/jpeg')
+      .send(Buffer.from('not-a-jpeg-image'))
+    expect(nonJpeg.status).toBe(400)
+    expect(nonJpeg.body.error).toBe('invalid_image')
+
+    const oversize = await request(app)
+      .post(`/api/screenshots/${crypto.randomUUID()}?entry_id=${emp1OpenEntry}&captured_at=${encodeURIComponent(nowIso)}`)
+      .set('Authorization', `Bearer ${emp1Tok}`)
+      .set('Content-Type', 'image/jpeg')
+      .send(Buffer.alloc(512_001, 0xff))
+    expect(oversize.status).toBe(413)
+    expect(oversize.body.error).toBe('too_large')
+
+    // Emp2 uploads a screenshot
+    const ss2Id = crypto.randomUUID()
+    const upload2 = await request(app)
+      .post(`/api/screenshots/${ss2Id}?entry_id=${emp2OpenEntry}&captured_at=${encodeURIComponent(nowIso)}`)
+      .set('Authorization', `Bearer ${emp2Tok}`)
+      .set('Content-Type', 'image/jpeg')
+      .send(fakeJpeg)
+    expect(upload2.status).toBe(201)
+
+    // 7. Scoping: manager sees emp1 only, employee sees own only, admin sees all
+    const mgrList = await request(app)
+      .get('/api/screenshots')
+      .set('Authorization', `Bearer ${mgrTok}`)
+    expect(mgrList.status).toBe(200)
+    expect(mgrList.body.items.map((i: any) => i.id)).toEqual([ss1Id])
+
+    const emp1List = await request(app)
+      .get('/api/screenshots')
+      .set('Authorization', `Bearer ${emp1Tok}`)
+    expect(emp1List.body.items.map((i: any) => i.id)).toEqual([ss1Id])
+
+    const adminList = await request(app)
+      .get('/api/screenshots')
+      .set('Authorization', `Bearer ${adminTok}`)
+    expect(adminList.body.items).toHaveLength(2)
+
+    // 8. Signed URL scope + access log
+    const mgrUrlAllowed = await request(app)
+      .get(`/api/screenshots/${ss1Id}/url`)
+      .set('Authorization', `Bearer ${mgrTok}`)
+    expect(mgrUrlAllowed.status).toBe(200)
+    expect(mgrUrlAllowed.body.url).toContain('fake-storage.local/sign/')
+
+    const mgrUrlDenied = await request(app)
+      .get(`/api/screenshots/${ss2Id}/url`)
+      .set('Authorization', `Bearer ${mgrTok}`)
+    expect(mgrUrlDenied.status).toBe(403)
+
+    const logRes = await pool.query(
+      `SELECT action FROM screenshot_access_log WHERE screenshot_id = $1`,
+      [ss1Id]
+    )
+    expect(logRes.rows.map((r) => r.action)).toContain('url')
+
+    // 9. Delete: manager cannot delete emp1's screenshot; owner/admin can
+    const mgrDel = await request(app)
+      .delete(`/api/screenshots/${ss1Id}`)
+      .set('Authorization', `Bearer ${mgrTok}`)
+    expect(mgrDel.status).toBe(403)
+
+    const ownerDel = await request(app)
+      .delete(`/api/screenshots/${ss1Id}`)
+      .set('Authorization', `Bearer ${emp1Tok}`)
+    expect(ownerDel.status).toBe(200)
+    expect(fakeStorage.objects.size).toBe(1)
+
+    // 10. Purge removes only old rows
+    await pool.query(
+      `UPDATE screenshots SET captured_at = NOW() - INTERVAL '45 days' WHERE id = $1`,
+      [ss2Id]
+    )
+    const purgeRes = await purgeExpiredScreenshots(30)
+    expect(purgeRes.deletedCount).toBe(1)
+    expect(fakeStorage.objects.size).toBe(0)
+
+    // 11. Deactivation cascade removes remaining screenshots for user
+    const ss3Id = crypto.randomUUID()
+    await request(app)
+      .post(`/api/screenshots/${ss3Id}?entry_id=${emp2OpenEntry}&captured_at=${encodeURIComponent(nowIso)}`)
+      .set('Authorization', `Bearer ${emp2Tok}`)
+      .set('Content-Type', 'image/jpeg')
+      .send(fakeJpeg)
+    expect(fakeStorage.objects.size).toBe(1)
+
+    await request(app)
+      .patch(`/api/users/${emp2Id}`)
+      .set('Authorization', `Bearer ${adminTok}`)
+      .send({ is_active: false })
+    expect(fakeStorage.objects.size).toBe(0)
+
+    setScreenshotStorageForTest(null)
   }, 45_000)
 })
