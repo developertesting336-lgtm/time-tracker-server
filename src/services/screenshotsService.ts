@@ -88,3 +88,76 @@ export async function upsertAdminScreenshotSettings(params: {
   )
   return res.rows[0]
 }
+
+export interface ScreenshotRecord {
+  id: string
+  entry_id: string
+  user_id: string
+  captured_at: Date
+  storage_path: string
+  size_bytes: number
+  width: number | null
+  height: number | null
+  created_at: Date
+}
+
+export async function getScreenshotById(id: string): Promise<ScreenshotRecord | null> {
+  const pool = getPool()!
+  const res = await pool.query<ScreenshotRecord>(
+    `SELECT id, entry_id, user_id, captured_at, storage_path, size_bytes, width, height, created_at
+     FROM screenshots WHERE id = $1 LIMIT 1`,
+    [id]
+  )
+  return res.rows[0] ?? null
+}
+
+export async function getTimeEntryForScreenshot(entryId: string): Promise<{
+  id: string
+  user_id: string | null
+  status: string
+  started_at: Date
+} | null> {
+  const pool = getPool()!
+  const res = await pool.query<{
+    id: string
+    user_id: string | null
+    status: string
+    started_at: Date
+  }>(`SELECT id, user_id, status, started_at FROM time_entries WHERE id = $1 LIMIT 1`, [entryId])
+  return res.rows[0] ?? null
+}
+
+export async function insertScreenshotRecord(params: {
+  id: string
+  entryId: string
+  userId: string
+  capturedAt: Date
+  storagePath: string
+  sizeBytes: number
+  width: number | null
+  height: number | null
+}): Promise<{ row: ScreenshotRecord; inserted: boolean }> {
+  const pool = getPool()!
+  const res = await pool.query<ScreenshotRecord>(
+    `INSERT INTO screenshots (
+       id, entry_id, user_id, captured_at, storage_path, size_bytes, width, height
+     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+     ON CONFLICT (id) DO NOTHING
+     RETURNING id, entry_id, user_id, captured_at, storage_path, size_bytes, width, height, created_at`,
+    [
+      params.id,
+      params.entryId,
+      params.userId,
+      params.capturedAt.toISOString(),
+      params.storagePath,
+      params.sizeBytes,
+      params.width,
+      params.height
+    ]
+  )
+  if (res.rows[0]) {
+    return { row: res.rows[0], inserted: true }
+  }
+  const existing = await getScreenshotById(params.id)
+  return { row: existing!, inserted: false }
+}

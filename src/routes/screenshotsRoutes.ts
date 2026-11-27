@@ -1,15 +1,23 @@
 // server/src/routes/screenshotsRoutes.ts
 // Screenshot settings, consent, upload, viewing, signed URL, and delete endpoints.
 
-import { Router, Response } from 'express'
+import express, { NextFunction, Request, Response, Router } from 'express'
 import { getUserById, isUsingMemoryFallback } from '../db.js'
+import { getScreenshotMaxBytes } from '../config.js'
 import { AuthenticatedRequest, requireAuth, requireRole } from '../middleware/auth.js'
 import { UpdateScreenshotSettingsSchema, UuidSchema } from '../types.js'
 import {
+  getScreenshotById,
+  getTimeEntryForScreenshot,
   getUserScreenshotSettings,
+  insertScreenshotRecord,
   recordUserScreenshotConsent,
   upsertAdminScreenshotSettings
 } from '../services/screenshotsService.js'
+import {
+  buildScreenshotStoragePath,
+  getScreenshotStorage
+} from '../services/screenshotStorage.js'
 
 export const screenshotsRouter = Router()
 
@@ -113,6 +121,191 @@ screenshotsRouter.put(
         err instanceof Error ? err.message : String(err)
       )
       res.status(500).json({ error: 'Failed to update screenshot settings' })
+    }
+  }
+)
+
+function readMetaParam(req: Request, queryKey: string, headerKey: string): string | undefined {
+  const q = req.query[queryKey]
+  if (typeof q === 'string' && q.trim().length > 0) return q.trim()
+  const h = req.headers[headerKey]
+  if (typeof h === 'string' && h.trim().length > 0) return h.trim()
+  return undefined
+}
+
+function isJpegBuffer(buf: Buffer): boolean {
+  return buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff
+}
+
+screenshotsRouter.post(
+  '/screenshots/:id',
+  requireAuth,
+  (req: Request, res: Response, next: NextFunction) => {
+    const parser = express.raw({ type: 'image/jpeg', limit: getScreenshotMaxBytes() })
+    parser(req, res, (err: any) => {
+      if (err) {
+        if (err.type === 'entity.too.large' || err.status === 413) {
+          res.status(413).json({
+            error: 'too_large',
+            message: `Screenshot exceeds maximum allowed size of ${getScreenshotMaxBytes()} bytes`
+          })
+          return
+        }
+        res.status(400).json({ error: 'invalid_image', message: 'Invalid image request body' })
+        return
+      }
+      next()
+    })
+  },
+  async (req: AuthenticatedRequest, res: Response): Promise<void> => {
+    if (isUsingMemoryFallback()) {
+      res.status(503).json({ error: 'Screenshots require PostgreSQL' })
+      return
+    }
+    if (!req.user) {
+      res.status(401).json({ error: 'User authentication required' })
+      return
+    }
+
+    const idResult = UuidSchema.safeParse(req.params.id)
+    if (!idResult.success) {
+      res.status(400).json({ error: 'Invalid screenshot ID' })
+      return
+    }
+    const screenshotId = idResult.data
+
+    try {
+      // 1. Settings & consent check
+      const settings = await getUserScreenshotSettings(req.user.id)
+      if (!settings.enabled) {
+        res.status(403).json({ error: 'disabled', message: 'Screenshots are disabled for this user' })
+        return
+      }
+      if (!settings.consent_accepted) {
+        res.status(403).json({
+          error: 'consent_required',
+          message: 'Screenshot consent is required for the current version'
+        })
+        return
+      }
+
+      // 2. Idempotency check before touching storage
+      const existing = await getScreenshotById(screenshotId)
+      if (existing) {
+        if (existing.user_id !== req.user.id) {
+          res.status(403).json({ error: 'Screenshot ID belongs to another user' })
+          return
+        }
+        res.status(200).json({ screenshot: existing, deduplicated: true })
+        return
+      }
+
+      // 3. Validate JPEG body & size
+      if (!Buffer.isBuffer(req.body) || req.body.length === 0) {
+        res.status(400).json({
+          error: 'invalid_image',
+          message: 'Request body must be image/jpeg'
+        })
+        return
+      }
+      const maxBytes = getScreenshotMaxBytes()
+      if (req.body.length > maxBytes) {
+        res.status(413).json({
+          error: 'too_large',
+          message: `Screenshot exceeds maximum allowed size of ${maxBytes} bytes`
+        })
+        return
+      }
+      if (!isJpegBuffer(req.body)) {
+        res.status(400).json({
+          error: 'invalid_image',
+          message: 'Invalid JPEG signature'
+        })
+        return
+      }
+
+      // 4. Validate metadata (entry_id, captured_at, width, height)
+      const rawEntryId = readMetaParam(req, 'entry_id', 'x-entry-id')
+      const entryIdResult = UuidSchema.safeParse(rawEntryId)
+      if (!entryIdResult.success) {
+        res.status(400).json({ error: 'Valid entry_id is required' })
+        return
+      }
+      const entryId = entryIdResult.data
+
+      const rawCapturedAt = readMetaParam(req, 'captured_at', 'x-captured-at')
+      const capturedAt = rawCapturedAt ? new Date(rawCapturedAt) : new Date(NaN)
+      if (Number.isNaN(capturedAt.getTime())) {
+        res.status(400).json({ error: 'Valid ISO captured_at is required' })
+        return
+      }
+
+      const rawWidth = readMetaParam(req, 'width', 'x-width')
+      const rawHeight = readMetaParam(req, 'height', 'x-height')
+      const width = rawWidth !== undefined ? parseInt(rawWidth, 10) : null
+      const height = rawHeight !== undefined ? parseInt(rawHeight, 10) : null
+      if (
+        (width !== null && (!Number.isInteger(width) || width <= 0)) ||
+        (height !== null && (!Number.isInteger(height) || height <= 0))
+      ) {
+        res.status(400).json({ error: 'width and height must be positive integers' })
+        return
+      }
+
+      // 5. Validate parent entry ownership, open status, and captured_at window
+      const entry = await getTimeEntryForScreenshot(entryId)
+      if (!entry) {
+        res.status(404).json({ error: 'Time entry not found' })
+        return
+      }
+      if (entry.user_id !== req.user.id) {
+        res.status(403).json({ error: 'Time entry belongs to another user' })
+        return
+      }
+      if (entry.status !== 'running' && entry.status !== 'paused') {
+        res.status(409).json({
+          error: 'entry_not_open',
+          message: 'Screenshots can only be uploaded for running or paused entries'
+        })
+        return
+      }
+
+      const nowMs = Date.now()
+      const capMs = capturedAt.getTime()
+      const startMs = new Date(entry.started_at).getTime()
+      if (capMs > nowMs + 60_000 || capMs < startMs - 60_000) {
+        res.status(400).json({
+          error: 'invalid_captured_at',
+          message: 'captured_at must be within the active entry window and not in the future'
+        })
+        return
+      }
+
+      // 6. Upload to private storage and persist metadata row
+      const storagePath = buildScreenshotStoragePath(req.user.id, capturedAt, screenshotId)
+      await getScreenshotStorage().upload(storagePath, req.body, 'image/jpeg')
+
+      const { row, inserted } = await insertScreenshotRecord({
+        id: screenshotId,
+        entryId,
+        userId: req.user.id,
+        capturedAt,
+        storagePath,
+        sizeBytes: req.body.length,
+        width,
+        height
+      })
+
+      res.status(inserted ? 201 : 200).json({
+        screenshot: row,
+        ...(inserted ? {} : { deduplicated: true })
+      })
+    } catch (err) {
+      console.error(
+        '[screenshotsRoutes] POST /screenshots/:id error:',
+        err instanceof Error ? err.message : String(err)
+      )
+      res.status(500).json({ error: 'Failed to upload screenshot' })
     }
   }
 )
