@@ -90,6 +90,11 @@ export const LoginSchema = z.object({
   })
 })
 
+export const WebLoginSchema = z.object({
+  email: z.string().email('Valid email is required'),
+  password: z.string().min(1, 'Password is required')
+})
+
 export const RefreshSchema = z.object({
   refresh_token: z.string().min(1, 'refresh_token is required')
 })

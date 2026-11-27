@@ -1240,4 +1240,120 @@ describe('PostgreSQL Migrations (real Postgres)', () => {
       expect(healthRes.status).toBe(200)
     })
   })
+
+  it('supports cookie-based web-auth (/api/web-auth/*) with CSRF header, rotation, reuse detection, logout, and employee 403', async () => {
+    const app = createApp()
+    const pool = getPool()!
+
+    const mgrEmail = 'web-mgr@example.com'
+    const empEmail = 'web-emp@example.com'
+    const pass = 'WebAuthPassword123!'
+    const hash = await hashPassword(pass)
+
+    await pool.query(
+      `INSERT INTO users (email, name, password_hash, role, must_change_password)
+       VALUES ($1, 'Web Manager', $3, 'manager', false), ($2, 'Web Emp', $3, 'employee', false)`,
+      [mgrEmail, empEmail, hash]
+    )
+
+    // 1. Employee is rejected with 403
+    const empRes = await request(app)
+      .post('/api/web-auth/login')
+      .send({ email: empEmail, password: pass })
+    expect(empRes.status).toBe(403)
+
+    // 2. Manager login sets httpOnly refresh cookie scoped to /api/web-auth and omits refresh_token from JSON
+    const loginRes = await request(app)
+      .post('/api/web-auth/login')
+      .send({ email: mgrEmail, password: pass })
+    expect(loginRes.status).toBe(200)
+    expect(loginRes.body.access_token).toBeTruthy()
+    expect(loginRes.body.refresh_token).toBeUndefined()
+    expect(loginRes.body.user.role).toBe('manager')
+
+    const setCookies = loginRes.headers['set-cookie'] as unknown as string[]
+    expect(Array.isArray(setCookies)).toBe(true)
+    const refreshCookie = setCookies.find((c) => c.startsWith('tt_web_refresh='))!
+    expect(refreshCookie).toContain('HttpOnly')
+    expect(refreshCookie).toContain('Path=/api/web-auth')
+    expect(refreshCookie).toContain('SameSite=Lax')
+    const cookiePair1 = refreshCookie.split(';')[0]
+
+    // 3. /api/web-auth/me returns manager user
+    const meRes = await request(app)
+      .get('/api/web-auth/me')
+      .set('Authorization', `Bearer ${loginRes.body.access_token}`)
+    expect(meRes.status).toBe(200)
+    expect(meRes.body.user.email).toBe(mgrEmail)
+
+    // 4. Refresh without X-Requested-With is rejected with 403
+    const noCsrfRes = await request(app)
+      .post('/api/web-auth/refresh')
+      .set('Cookie', cookiePair1)
+    expect(noCsrfRes.status).toBe(403)
+
+    // 5. Refresh with cookie + X-Requested-With rotates cookie & returns new access_token
+    const refreshRes = await request(app)
+      .post('/api/web-auth/refresh')
+      .set('Cookie', cookiePair1)
+      .set('X-Requested-With', 'XMLHttpRequest')
+    expect(refreshRes.status).toBe(200)
+    expect(refreshRes.body.access_token).toBeTruthy()
+    expect(refreshRes.body.refresh_token).toBeUndefined()
+    const setCookies2 = refreshRes.headers['set-cookie'] as unknown as string[]
+    const cookiePair2 = setCookies2.find((c) => c.startsWith('tt_web_refresh='))!.split(';')[0]
+    expect(cookiePair2).not.toBe(cookiePair1)
+
+    // 6. Reuse of old refresh cookie after 10s revokes device refresh tokens
+    await pool.query(
+      `UPDATE refresh_tokens SET revoked_at = NOW() - INTERVAL '15 seconds' WHERE user_id = $1 AND revoked_at IS NOT NULL`,
+      [loginRes.body.user.id]
+    )
+    const reuseRes = await request(app)
+      .post('/api/web-auth/refresh')
+      .set('Cookie', cookiePair1)
+      .set('X-Requested-With', 'XMLHttpRequest')
+    expect(reuseRes.status).toBe(401)
+
+    const revokedFollowup = await request(app)
+      .post('/api/web-auth/refresh')
+      .set('Cookie', cookiePair2)
+      .set('X-Requested-With', 'XMLHttpRequest')
+    expect(revokedFollowup.status).toBe(401)
+
+    // 7. Re-login & logout without CSRF fails (403); with CSRF clears cookie and revokes token
+    const loginRes2 = await request(app)
+      .post('/api/web-auth/login')
+      .send({ email: mgrEmail, password: pass })
+    const cookiePair3 = (loginRes2.headers['set-cookie'] as unknown as string[])
+      .find((c) => c.startsWith('tt_web_refresh='))!
+      .split(';')[0]
+
+    const logoutNoCsrf = await request(app)
+      .post('/api/web-auth/logout')
+      .set('Cookie', cookiePair3)
+    expect(logoutNoCsrf.status).toBe(403)
+
+    const logoutRes = await request(app)
+      .post('/api/web-auth/logout')
+      .set('Cookie', cookiePair3)
+      .set('X-Requested-With', 'XMLHttpRequest')
+    expect(logoutRes.status).toBe(200)
+    expect(logoutRes.body.success).toBe(true)
+    const clearedCookie = (logoutRes.headers['set-cookie'] as unknown as string[]).find((c) =>
+      c.startsWith('tt_web_refresh=')
+    )!
+    expect(clearedCookie).toMatch(/Expires=Thu, 01 Jan 1970|Max-Age=0/i)
+
+    // 8. Desktop /api/auth/login still returns refresh_token in JSON
+    const desktopLogin = await request(app)
+      .post('/api/auth/login')
+      .send({
+        email: empEmail,
+        password: pass,
+        device: { name: 'DesktopPC', platform: 'win32', hostname: 'desk' }
+      })
+    expect(desktopLogin.status).toBe(200)
+    expect(desktopLogin.body.refresh_token).toBeTruthy()
+  }, 30_000)
 })

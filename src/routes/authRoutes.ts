@@ -13,25 +13,18 @@ import {
   createRefreshToken,
   findOrCreateUserDevice,
   getDeviceById,
-  getRefreshTokenByHash,
-  getUserByEmail,
   getUserById,
   isUsingMemoryFallback,
-  recordFailedLogin,
-  resetLoginFailures,
-  revokeAllDeviceRefreshTokens,
   revokeRefreshTokenByHash,
-  rotateRefreshToken,
   updateUserPasswordAndRevokeOtherTokens
 } from '../db.js'
 import {
-  getRefreshTokenTtlDays
-} from '../config.js'
-import {
-  equalizeUnknownUserTiming,
+  authenticateUserCredentials,
+  computeRefreshExpiry,
   generateOpaqueToken,
   hashPassword,
   hashToken,
+  rotateUserRefreshToken,
   signAccessToken,
   verifyPassword
 } from '../services/authService.js'
@@ -46,13 +39,6 @@ const authIpLimiter = rateLimit({
   legacyHeaders: false,
   message: { error: 'Too many authentication attempts, please try again later' }
 })
-
-const GENERIC_LOGIN_ERROR = 'Invalid email or password'
-
-function computeRefreshExpiry(): Date {
-  const ttlDays = getRefreshTokenTtlDays()
-  return new Date(Date.now() + ttlDays * 24 * 60 * 60 * 1000)
-}
 
 /**
  * POST /api/auth/login
@@ -72,36 +58,15 @@ authRouter.post('/login', authIpLimiter, async (req: Request, res: Response): Pr
     return
   }
 
-  const email = parseResult.data.email.trim().toLowerCase()
-  const { password, device } = parseResult.data
+  const { email, password, device } = parseResult.data
 
   try {
-    const user = await getUserByEmail(email)
-    if (!user) {
-      await equalizeUnknownUserTiming(password)
-      res.status(401).json({ error: GENERIC_LOGIN_ERROR })
+    const authResult = await authenticateUserCredentials(email, password)
+    if (!authResult.ok) {
+      res.status(authResult.status).json({ error: authResult.error })
       return
     }
-
-    if (user.locked_until && new Date(user.locked_until).getTime() > Date.now()) {
-      await equalizeUnknownUserTiming(password)
-      res.status(401).json({ error: GENERIC_LOGIN_ERROR })
-      return
-    }
-
-    const passwordOk = await verifyPassword(user.password_hash, password)
-    if (!passwordOk) {
-      await recordFailedLogin(user.id, 5, 15)
-      res.status(401).json({ error: GENERIC_LOGIN_ERROR })
-      return
-    }
-
-    if (!user.is_active) {
-      res.status(401).json({ error: GENERIC_LOGIN_ERROR })
-      return
-    }
-
-    await resetLoginFailures(user.id)
+    const { user } = authResult
 
     const boundDevice = await findOrCreateUserDevice(user.id, device)
     const { token: accessToken, expiresIn } = signAccessToken({
@@ -153,74 +118,24 @@ authRouter.post('/refresh', authIpLimiter, async (req: Request, res: Response): 
   }
 
   try {
-    const tokenHash = hashToken(parseResult.data.refresh_token.trim())
-    const existing = await getRefreshTokenByHash(tokenHash)
-
-    if (!existing) {
-      res.status(401).json({ error: 'Invalid refresh token' })
+    const rotated = await rotateUserRefreshToken(parseResult.data.refresh_token)
+    if (!rotated.ok) {
+      res.status(rotated.status).json({ error: rotated.error })
       return
     }
-
-    // Reuse detection with 10-second grace window for concurrent refresh races
-    if (existing.revoked_at !== null) {
-      const revokedAgeMs =
-        typeof existing.revoked_age_ms === 'number'
-          ? existing.revoked_age_ms
-          : Number(existing.revoked_age_ms ?? 0)
-      if (revokedAgeMs >= 10_000) {
-        await revokeAllDeviceRefreshTokens(existing.device_id)
-      }
-      res.status(401).json({ error: 'Refresh token revoked' })
-      return
-    }
-
-    if (new Date(existing.expires_at).getTime() <= Date.now()) {
-      res.status(401).json({ error: 'Refresh token expired' })
-      return
-    }
-
-    const [user, device] = await Promise.all([
-      getUserById(existing.user_id),
-      getDeviceById(existing.device_id)
-    ])
-
-    if (!user || !user.is_active || !device || device.revoked_at !== null) {
-      res.status(401).json({ error: 'Session is no longer active' })
-      return
-    }
-
-    const nextRawRefresh = generateOpaqueToken()
-    const rotated = await rotateRefreshToken(existing.id, {
-      userId: user.id,
-      deviceId: device.id,
-      tokenHash: hashToken(nextRawRefresh),
-      expiresAt: computeRefreshExpiry()
-    })
-
-    if (!rotated) {
-      // Lost a concurrent race on the same token (within grace window); do not revoke device
-      res.status(401).json({ error: 'Refresh token revoked' })
-      return
-    }
-
-    const { token: accessToken, expiresIn } = signAccessToken({
-      sub: user.id,
-      role: user.role,
-      did: device.id
-    })
 
     res.json({
-      access_token: accessToken,
-      refresh_token: nextRawRefresh,
-      expires_in: expiresIn,
+      access_token: rotated.accessToken,
+      refresh_token: rotated.nextRawRefresh,
+      expires_in: rotated.expiresIn,
       user: {
-        id: user.id,
-        email: user.email,
-        name: user.name,
-        role: user.role,
-        must_change_password: user.must_change_password
+        id: rotated.user.id,
+        email: rotated.user.email,
+        name: rotated.user.name,
+        role: rotated.user.role,
+        must_change_password: rotated.user.must_change_password
       },
-      device_id: device.id
+      device_id: rotated.device.id
     })
   } catch (err) {
     console.error('[authRoutes] Refresh error:', err instanceof Error ? err.message : String(err))
