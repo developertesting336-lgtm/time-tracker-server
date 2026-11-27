@@ -392,20 +392,6 @@ describe('PostgreSQL Migrations (real Postgres)', () => {
       device: { name: 'Laptop' }
     })
     expect(lockedRes.status).toBe(401)
-
-    // 6. Legacy device auth gated by ALLOW_LEGACY_DEVICE_AUTH
-    process.env.ALLOW_LEGACY_DEVICE_AUTH = 'false'
-    const legacyDisabled = await request(app)
-      .post('/api/auth/register-device')
-      .send({ device_name: 'Legacy' })
-    expect(legacyDisabled.status).toBe(403)
-
-    process.env.ALLOW_LEGACY_DEVICE_AUTH = 'true'
-    const legacyEnabled = await request(app)
-      .post('/api/auth/register-device')
-      .send({ device_name: 'Legacy' })
-    expect(legacyEnabled.status).toBe(201)
-    delete process.env.ALLOW_LEGACY_DEVICE_AUTH
   }, 30_000)
 
   it('protects entries/projects, attaches user_id on push, and scopes entries by role', async () => {
@@ -954,20 +940,6 @@ describe('PostgreSQL Migrations (real Postgres)', () => {
       .set('Authorization', `Bearer ${empLogin.body.access_token}`)
     const clearedEntry = empEntries.body.entries.find((e: any) => e.id === eNotAssigned)
     expect(clearedEntry.flag_reason).toBeNull()
-
-    // Legacy device token still works with ALLOW_LEGACY_DEVICE_AUTH=true
-    process.env.ALLOW_LEGACY_DEVICE_AUTH = 'true'
-    const legacyReg = await request(app)
-      .post('/api/auth/register-device')
-      .send({ device_name: 'LegacyPushPC' })
-    const legacyEntryId = crypto.randomUUID()
-    const legacyPush = await request(app)
-      .post('/api/sync/push')
-      .set('Authorization', `Bearer ${legacyReg.body.token}`)
-      .send({ entries: [makeEntry(legacyEntryId, 'proj_legacy_auto')] })
-    expect(legacyPush.status).toBe(200)
-    expect(legacyPush.body.accepted_ids).toEqual([legacyEntryId])
-    delete process.env.ALLOW_LEGACY_DEVICE_AUTH
   }, 45_000)
 
   it('supports open entry lifecycle (running -> paused -> stopped + stale guard) and input_buckets push with savepoints & ownership checks', async () => {
@@ -1204,31 +1176,6 @@ describe('PostgreSQL Migrations (real Postgres)', () => {
     )
     expect(Number(countRes.rows[0].count)).toBe(2)
 
-    // 5. Legacy device token with input_buckets does not error (buckets ignored)
-    process.env.ALLOW_LEGACY_DEVICE_AUTH = 'true'
-    const legacyReg = await request(app)
-      .post('/api/auth/register-device')
-      .send({ device_name: 'LegacyBucketPC' })
-    const legacyRes = await request(app)
-      .post('/api/sync/push')
-      .set('Authorization', `Bearer ${legacyReg.body.token}`)
-      .send({
-        entries: [],
-        input_buckets: [
-          {
-            id: 'b-legacy',
-            entry_id: openEntryId,
-            bucket_start: '2026-11-26T10:00:00.000Z',
-            key_count: 1,
-            click_count: 1,
-            mouse_active_seconds: 1
-          }
-        ]
-      })
-    expect(legacyRes.status).toBe(200)
-    expect(legacyRes.body.accepted_input_bucket_ids).toEqual([])
-    delete process.env.ALLOW_LEGACY_DEVICE_AUTH
-
     // 6. GET /api/entries returns input_totals (zeros if none) and optional ?include=input_buckets, scoped by user
     const emp1EntriesRes = await request(app)
       .get('/api/entries')
@@ -1263,4 +1210,35 @@ describe('PostgreSQL Migrations (real Postgres)', () => {
     })
     expect(emp2IncludeRes.body.entries[0].input_buckets).toEqual([])
   }, 45_000)
+})
+
+describe('Legacy device auth removed', () => {
+  let app: any
+
+  beforeAll(async () => {
+    app = createApp()
+  })
+
+  it('POST /api/auth/register-device is gone (404, no crash)', async () => {
+    const res = await request(app)
+      .post('/api/auth/register-device')
+      .send({ device_name: 'Anything' })
+    expect(res.status).toBe(404)
+  })
+
+  it('an old device token is rejected with 401 (no crash)', async () => {
+    const pool = getPool()!
+    const rawToken = 'old-device-token-issued-before-removal'
+    const tokenHash = crypto.createHash('sha256').update(rawToken).digest('hex')
+    await pool.query(
+      `INSERT INTO devices (id, device_name, platform, hostname, token_hash, created_at, last_seen_at)
+       VALUES ($1, $2, $3, $4, $5, NOW(), NOW())`,
+      [crypto.randomUUID(), 'Old PC', 'win32', 'host', tokenHash]
+    )
+
+    const res = await request(app)
+      .get('/api/auth/verify')
+      .set('Authorization', `Bearer ${rawToken}`)
+    expect(res.status).toBe(401)
+  })
 })
