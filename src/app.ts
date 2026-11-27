@@ -50,8 +50,8 @@ export function createApp(): Express {
   app.use('/api/sync', syncRouter)
   app.use('/api', entriesRouter)
   app.use('/api', projectsRouter)
-  app.use('/api', usersRouter)
   app.use('/api', screenshotsRouter)
+  app.use('/api', usersRouter)
 
   return app
 }
