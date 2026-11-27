@@ -141,6 +141,15 @@ export const AddProjectMemberSchema = z.object({
   role_in_project: z.enum(['member', 'manager']).optional().default('member')
 })
 
+export const ReportsQuerySchema = z.object({
+  from: z.string().optional(),
+  to: z.string().optional(),
+  project_id: z.string().min(1).max(64).optional(),
+  user_id: z.string().uuid('user_id must be a valid UUID').optional(),
+  limit: z.coerce.number().int().min(1).max(200).optional().default(50),
+  offset: z.coerce.number().int().min(0).optional().default(0)
+})
+
 export interface UserRecord {
   id: string
   email: string

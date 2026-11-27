@@ -6,6 +6,7 @@ import cors from 'cors'
 import { getWebOrigins } from './config.js'
 import { authRouter } from './routes/authRoutes.js'
 import { webAuthRouter } from './routes/webAuthRoutes.js'
+import { reportsRouter } from './routes/reportsRoutes.js'
 import { syncRouter } from './routes/syncRoutes.js'
 import { entriesRouter } from './routes/entriesRoutes.js'
 import { projectsRouter } from './routes/projectsRoutes.js'
@@ -44,6 +45,7 @@ export function createApp(): Express {
   // Mount API routers
   app.use('/api/auth', authRouter)
   app.use('/api/web-auth', webAuthRouter)
+  app.use('/api/reports', reportsRouter)
   app.use('/api/sync', syncRouter)
   app.use('/api', entriesRouter)
   app.use('/api', projectsRouter)

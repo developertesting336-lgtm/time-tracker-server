@@ -1356,4 +1356,227 @@ describe('PostgreSQL Migrations (real Postgres)', () => {
     expect(desktopLogin.status).toBe(200)
     expect(desktopLogin.body.refresh_token).toBeTruthy()
   }, 30_000)
+
+  it('provides scoped /api/reports/* (summary, by-user, by-project, by-day) with open_entries separation, bucket totals, employee 403, and 366-day cap', async () => {
+    const app = createApp()
+    const pool = getPool()!
+
+    const adminEmail = 'rep-admin@example.com'
+    const mgrEmail = 'rep-mgr@example.com'
+    const emp1Email = 'rep-emp1@example.com'
+    const emp2Email = 'rep-emp2@example.com'
+    const pass = 'ReportsTestPass123!'
+    const hash = await hashPassword(pass)
+
+    await pool.query(
+      `INSERT INTO users (email, name, password_hash, role, must_change_password)
+       VALUES
+         ($1, 'Rep Admin', $5, 'admin', false),
+         ($2, 'Rep Manager', $5, 'manager', false),
+         ($3, 'Rep Emp1', $5, 'employee', false),
+         ($4, 'Rep Emp2', $5, 'employee', false)`,
+      [adminEmail, mgrEmail, emp1Email, emp2Email, hash]
+    )
+
+    const [adminL, mgrL, emp1L, emp2L] = await Promise.all([
+      request(app).post('/api/auth/login').send({
+        email: adminEmail,
+        password: pass,
+        device: { name: 'A', platform: 'win32', hostname: 'a' }
+      }),
+      request(app).post('/api/auth/login').send({
+        email: mgrEmail,
+        password: pass,
+        device: { name: 'M', platform: 'win32', hostname: 'm' }
+      }),
+      request(app).post('/api/auth/login').send({
+        email: emp1Email,
+        password: pass,
+        device: { name: 'E1', platform: 'win32', hostname: 'e1' }
+      }),
+      request(app).post('/api/auth/login').send({
+        email: emp2Email,
+        password: pass,
+        device: { name: 'E2', platform: 'win32', hostname: 'e2' }
+      })
+    ])
+
+    const adminTok = adminL.body.access_token as string
+    const mgrTok = mgrL.body.access_token as string
+    const emp1Tok = emp1L.body.access_token as string
+    const emp2Tok = emp2L.body.access_token as string
+
+    // Admin creates two projects: managedProj (mgr is manager) and otherProj (mgr is NOT manager)
+    const managedProjRes = await request(app)
+      .post('/api/projects')
+      .set('Authorization', `Bearer ${adminTok}`)
+      .send({ name: 'Managed Report Project' })
+    const otherProjRes = await request(app)
+      .post('/api/projects')
+      .set('Authorization', `Bearer ${adminTok}`)
+      .send({ name: 'Other Report Project' })
+
+    const managedProjId = managedProjRes.body.project.id as string
+    const otherProjId = otherProjRes.body.project.id as string
+
+    // Assign mgr as manager of managedProjId, and emp1 as member of managedProjId
+    await request(app)
+      .post(`/api/projects/${managedProjId}/members`)
+      .set('Authorization', `Bearer ${adminTok}`)
+      .send({ user_id: mgrL.body.user.id, role_in_project: 'manager' })
+    await request(app)
+      .post(`/api/projects/${managedProjId}/members`)
+      .set('Authorization', `Bearer ${adminTok}`)
+      .send({ user_id: emp1L.body.user.id, role_in_project: 'member' })
+
+    // Assign emp2 to otherProjId
+    await request(app)
+      .post(`/api/projects/${otherProjId}/members`)
+      .set('Authorization', `Bearer ${adminTok}`)
+      .send({ user_id: emp2L.body.user.id, role_in_project: 'member' })
+
+    // Emp1 pushes: 1 closed entry (120_000ms) with 2 input buckets + 1 running entry (duration_ms: 0) on managedProjId
+    const e1Closed = crypto.randomUUID()
+    const e1Open = crypto.randomUUID()
+    await request(app)
+      .post('/api/sync/push')
+      .set('Authorization', `Bearer ${emp1Tok}`)
+      .send({
+        entries: [
+          {
+            id: e1Closed,
+            project_id: managedProjId,
+            started_at: '2026-11-20T09:00:00.000Z',
+            ended_at: '2026-11-20T09:02:00.000Z',
+            duration_ms: 120_000,
+            status: 'stopped',
+            updated_at: '2026-11-20T09:02:00.000Z',
+            activity_segments: []
+          },
+          {
+            id: e1Open,
+            project_id: managedProjId,
+            started_at: '2026-11-20T10:00:00.000Z',
+            ended_at: null,
+            duration_ms: 0,
+            status: 'running',
+            updated_at: '2026-11-20T10:01:00.000Z',
+            activity_segments: []
+          }
+        ],
+        input_buckets: [
+          {
+            id: 'rb-1',
+            entry_id: e1Closed,
+            bucket_start: '2026-11-20T09:00:00.000Z',
+            key_count: 100,
+            click_count: 20,
+            mouse_active_seconds: 40
+          },
+          {
+            id: 'rb-2',
+            entry_id: e1Closed,
+            bucket_start: '2026-11-20T09:01:00.000Z',
+            key_count: 50,
+            click_count: 10,
+            mouse_active_seconds: 20
+          }
+        ]
+      })
+
+    // Emp2 pushes: 1 closed entry (60_000ms) on otherProjId + 1 flagged (unknown project) entry (30_000ms)
+    const e2Other = crypto.randomUUID()
+    const e2Flagged = crypto.randomUUID()
+    await request(app)
+      .post('/api/sync/push')
+      .set('Authorization', `Bearer ${emp2Tok}`)
+      .send({
+        entries: [
+          {
+            id: e2Other,
+            project_id: otherProjId,
+            started_at: '2026-11-20T11:00:00.000Z',
+            ended_at: '2026-11-20T11:01:00.000Z',
+            duration_ms: 60_000,
+            status: 'stopped',
+            updated_at: '2026-11-20T11:01:00.000Z',
+            activity_segments: []
+          },
+          {
+            id: e2Flagged,
+            project_id: 'proj_does_not_exist',
+            started_at: '2026-11-21T12:00:00.000Z',
+            ended_at: '2026-11-21T12:00:30.000Z',
+            duration_ms: 30_000,
+            status: 'stopped',
+            updated_at: '2026-11-21T12:00:30.000Z',
+            activity_segments: []
+          }
+        ]
+      })
+
+    // 1. Employee gets 403 on all /api/reports/*
+    const empSummary = await request(app)
+      .get('/api/reports/summary?from=2026-11-19&to=2026-11-22')
+      .set('Authorization', `Bearer ${emp1Tok}`)
+    expect(empSummary.status).toBe(403)
+
+    // 2. Date range > 366 days is rejected with 400
+    const tooLongRes = await request(app)
+      .get('/api/reports/summary?from=2025-01-01&to=2026-11-22')
+      .set('Authorization', `Bearer ${adminTok}`)
+    expect(tooLongRes.status).toBe(400)
+
+    // 3. Manager sees ONLY managedProjId (120_000ms closed, 1 open entry, 150 keys / 30 clicks / 60s)
+    const mgrSummary = await request(app)
+      .get('/api/reports/summary?from=2026-11-19&to=2026-11-22')
+      .set('Authorization', `Bearer ${mgrTok}`)
+    expect(mgrSummary.status).toBe(200)
+    expect(mgrSummary.body.totals).toEqual({
+      entry_count: 1,
+      total_duration_ms: 120_000,
+      flagged_entries_count: 0,
+      input_totals: {
+        key_count: 150,
+        click_count: 30,
+        mouse_active_seconds: 60
+      }
+    })
+    expect(mgrSummary.body.open_entries.count).toBe(1)
+    expect(mgrSummary.body.open_entries.entries[0].id).toBe(e1Open)
+
+    // 4. Admin sees all closed entries in range (120_000 + 60_000 + 30_000 = 210_000ms), 1 flagged, 1 open
+    const adminSummary = await request(app)
+      .get('/api/reports/summary?from=2026-11-19&to=2026-11-22')
+      .set('Authorization', `Bearer ${adminTok}`)
+    expect(adminSummary.status).toBe(200)
+    expect(adminSummary.body.totals.entry_count).toBe(3)
+    expect(adminSummary.body.totals.total_duration_ms).toBe(210_000)
+    expect(adminSummary.body.totals.flagged_entries_count).toBe(1)
+    expect(adminSummary.body.totals.input_totals).toEqual({
+      key_count: 150,
+      click_count: 30,
+      mouse_active_seconds: 60
+    })
+
+    // 5. /by-user, /by-project, /by-day with pagination
+    const byUserRes = await request(app)
+      .get('/api/reports/by-user?from=2026-11-19&to=2026-11-22&limit=1&offset=0')
+      .set('Authorization', `Bearer ${adminTok}`)
+    expect(byUserRes.status).toBe(200)
+    expect(byUserRes.body.total).toBe(2)
+    expect(byUserRes.body.items).toHaveLength(1)
+
+    const byProjectRes = await request(app)
+      .get('/api/reports/by-project?from=2026-11-19&to=2026-11-22')
+      .set('Authorization', `Bearer ${mgrTok}`)
+    expect(byProjectRes.status).toBe(200)
+    expect(byProjectRes.body.items.map((p: any) => p.project_id)).toEqual([managedProjId])
+
+    const byDayRes = await request(app)
+      .get('/api/reports/by-day?from=2026-11-19&to=2026-11-22')
+      .set('Authorization', `Bearer ${adminTok}`)
+    expect(byDayRes.status).toBe(200)
+    expect(byDayRes.body.items.map((d: any) => d.date)).toEqual(['2026-11-20', '2026-11-21'])
+  }, 45_000)
 })
