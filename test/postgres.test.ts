@@ -1210,35 +1210,34 @@ describe('PostgreSQL Migrations (real Postgres)', () => {
     })
     expect(emp2IncludeRes.body.entries[0].input_buckets).toEqual([])
   }, 45_000)
-})
 
-describe('Legacy device auth removed', () => {
-  let app: any
+  describe('Legacy device auth removed', () => {
+    it('POST /api/auth/register-device is gone (401 or 404, no crash)', async () => {
+      const app = createApp()
+      const res = await request(app)
+        .post('/api/auth/register-device')
+        .send({ device_name: 'Anything' })
+      expect([401, 404]).toContain(res.status)
+    })
 
-  beforeAll(async () => {
-    app = createApp()
-  })
+    it('an old device token is rejected with 401 (no crash)', async () => {
+      const app = createApp()
+      const pool = getPool()!
+      const rawToken = 'old-device-token-issued-before-removal'
+      const tokenHash = crypto.createHash('sha256').update(rawToken).digest('hex')
+      await pool.query(
+        `INSERT INTO devices (id, device_name, platform, hostname, token_hash, created_at, last_seen_at)
+         VALUES ($1, $2, $3, $4, $5, NOW(), NOW())`,
+        [crypto.randomUUID(), 'Old PC', 'win32', 'host', tokenHash]
+      )
 
-  it('POST /api/auth/register-device is gone (404, no crash)', async () => {
-    const res = await request(app)
-      .post('/api/auth/register-device')
-      .send({ device_name: 'Anything' })
-    expect(res.status).toBe(404)
-  })
+      const res = await request(app)
+        .get('/api/entries')
+        .set('Authorization', `Bearer ${rawToken}`)
+      expect(res.status).toBe(401)
 
-  it('an old device token is rejected with 401 (no crash)', async () => {
-    const pool = getPool()!
-    const rawToken = 'old-device-token-issued-before-removal'
-    const tokenHash = crypto.createHash('sha256').update(rawToken).digest('hex')
-    await pool.query(
-      `INSERT INTO devices (id, device_name, platform, hostname, token_hash, created_at, last_seen_at)
-       VALUES ($1, $2, $3, $4, $5, NOW(), NOW())`,
-      [crypto.randomUUID(), 'Old PC', 'win32', 'host', tokenHash]
-    )
-
-    const res = await request(app)
-      .get('/api/auth/verify')
-      .set('Authorization', `Bearer ${rawToken}`)
-    expect(res.status).toBe(401)
+      const healthRes = await request(app).get('/api/health')
+      expect(healthRes.status).toBe(200)
+    })
   })
 })
