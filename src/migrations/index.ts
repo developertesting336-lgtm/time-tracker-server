@@ -217,6 +217,65 @@ export const MIGRATIONS: Migration[] = [
       CREATE INDEX IF NOT EXISTS idx_time_entries_user_started ON time_entries(user_id, started_at);
       CREATE INDEX IF NOT EXISTS idx_time_entries_open_status ON time_entries(status) WHERE status IN ('running', 'paused');
     `
+  },
+  {
+    version: 6,
+    name: 'screenshots_and_consent',
+    sql: `
+      CREATE TABLE IF NOT EXISTS screenshot_settings (
+        user_id UUID PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+        enabled BOOLEAN NOT NULL DEFAULT false,
+        interval_minutes INT NOT NULL DEFAULT 10 CHECK (interval_minutes BETWEEN 5 AND 60),
+        updated_by UUID REFERENCES users(id) ON DELETE SET NULL,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+
+      CREATE TABLE IF NOT EXISTS screenshot_consents (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        consent_version INT NOT NULL,
+        accepted_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        UNIQUE (user_id, consent_version)
+      );
+
+      CREATE TABLE IF NOT EXISTS screenshots (
+        id UUID PRIMARY KEY,
+        entry_id UUID NOT NULL REFERENCES time_entries(id) ON DELETE CASCADE,
+        user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        captured_at TIMESTAMPTZ NOT NULL,
+        storage_path TEXT NOT NULL,
+        size_bytes INT NOT NULL CHECK (size_bytes > 0),
+        width INT CHECK (width IS NULL OR width > 0),
+        height INT CHECK (height IS NULL OR height > 0),
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_screenshots_user_captured ON screenshots(user_id, captured_at);
+      CREATE INDEX IF NOT EXISTS idx_screenshots_entry_id ON screenshots(entry_id);
+
+      CREATE TABLE IF NOT EXISTS screenshot_access_log (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        screenshot_id UUID REFERENCES screenshots(id) ON DELETE SET NULL,
+        viewer_user_id UUID REFERENCES users(id) ON DELETE SET NULL,
+        action TEXT NOT NULL CHECK (action IN ('url', 'delete')),
+        at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+
+      ALTER TABLE screenshot_settings ENABLE ROW LEVEL SECURITY;
+      ALTER TABLE screenshot_consents ENABLE ROW LEVEL SECURITY;
+      ALTER TABLE screenshots ENABLE ROW LEVEL SECURITY;
+      ALTER TABLE screenshot_access_log ENABLE ROW LEVEL SECURITY;
+
+      DO $$
+      BEGIN
+        IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon') THEN
+          REVOKE ALL ON screenshot_settings, screenshot_consents, screenshots, screenshot_access_log FROM anon;
+        END IF;
+        IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticated') THEN
+          REVOKE ALL ON screenshot_settings, screenshot_consents, screenshots, screenshot_access_log FROM authenticated;
+        END IF;
+      END $$;
+    `
   }
 ]
 
