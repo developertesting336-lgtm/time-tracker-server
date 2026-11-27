@@ -7,11 +7,9 @@ import {
   ChangePasswordSchema,
   LoginSchema,
   LogoutSchema,
-  RefreshSchema,
-  RegisterDeviceSchema
+  RefreshSchema
 } from '../types.js'
 import {
-  createDevice,
   createRefreshToken,
   findOrCreateUserDevice,
   getDeviceById,
@@ -27,8 +25,7 @@ import {
   updateUserPasswordAndRevokeOtherTokens
 } from '../db.js'
 import {
-  getRefreshTokenTtlDays,
-  isLegacyDeviceAuthEnabled
+  getRefreshTokenTtlDays
 } from '../config.js'
 import {
   equalizeUnknownUserTiming,
@@ -330,49 +327,6 @@ authRouter.post(
     }
   }
 )
-
-/**
- * Legacy device registration (enabled only when ALLOW_LEGACY_DEVICE_AUTH=true).
- */
-authRouter.post('/register-device', async (req: Request, res: Response): Promise<void> => {
-  if (!isLegacyDeviceAuthEnabled()) {
-    res.status(403).json({ error: 'Legacy device registration is disabled' })
-    return
-  }
-
-  const parseResult = RegisterDeviceSchema.safeParse(req.body)
-  if (!parseResult.success) {
-    res.status(400).json({
-      error: 'Invalid device registration data',
-      details: parseResult.error.format()
-    })
-    return
-  }
-
-  const { device_name, platform, hostname } = parseResult.data
-
-  try {
-    const rawToken = generateOpaqueToken()
-    const tokenHash = hashToken(rawToken)
-
-    const device = await createDevice({
-      device_name,
-      platform,
-      hostname,
-      token_hash: tokenHash
-    })
-
-    res.status(201).json({
-      success: true,
-      token: rawToken,
-      device_id: device.id,
-      device_name: device.device_name
-    })
-  } catch (err) {
-    console.error('[authRoutes] Error registering device:', err instanceof Error ? err.message : String(err))
-    res.status(500).json({ error: 'Failed to register device' })
-  }
-})
 
 /**
  * Endpoint to verify whether a Bearer token is currently valid.

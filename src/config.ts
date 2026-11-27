@@ -44,10 +44,3 @@ export function getRefreshTokenTtlDays(): number {
   const parsed = raw ? parseInt(raw, 10) : 30
   return Number.isFinite(parsed) && parsed > 0 ? parsed : 30
 }
-
-export function isLegacyDeviceAuthEnabled(): boolean {
-  const raw = process.env.ALLOW_LEGACY_DEVICE_AUTH
-  if (raw === 'true') return true
-  if (raw === 'false') return false
-  return process.env.NODE_ENV !== 'production'
-}

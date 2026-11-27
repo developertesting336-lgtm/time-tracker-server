@@ -1,16 +1,9 @@
 // server/src/middleware/auth.ts
-// JWT + legacy device Bearer token authentication and role authorization middleware.
+// JWT user authentication and role authorization middleware.
 
 import { Request, Response, NextFunction } from 'express'
-import {
-  getDeviceById,
-  getDeviceByTokenHash,
-  getUserById,
-  isUsingMemoryFallback,
-  touchDevice
-} from '../db.js'
-import { isLegacyDeviceAuthEnabled } from '../config.js'
-import { hashToken, verifyAccessToken } from '../services/authService.js'
+import { getDeviceById, getUserById, touchDevice } from '../db.js'
+import { verifyAccessToken } from '../services/authService.js'
 import type { DeviceRecord, UserRole } from '../types.js'
 
 export interface AuthenticatedUser {
@@ -24,7 +17,7 @@ export interface AuthenticatedUser {
 export interface AuthenticatedRequest extends Request {
   user?: AuthenticatedUser
   device?: DeviceRecord
-  authType?: 'jwt' | 'legacy_device'
+  authType?: 'jwt'
 }
 
 export async function requireAuth(
@@ -45,63 +38,28 @@ export async function requireAuth(
   }
 
   try {
-    // 1. Try user JWT authentication (Postgres-backed)
-    if (!isUsingMemoryFallback()) {
-      const claims = verifyAccessToken(rawToken)
-      if (claims) {
-        const [user, device] = await Promise.all([
-          getUserById(claims.sub),
-          getDeviceById(claims.did)
-        ])
+    const claims = verifyAccessToken(rawToken)
+    if (claims) {
+      const [user, device] = await Promise.all([
+        getUserById(claims.sub),
+        getDeviceById(claims.did)
+      ])
 
-        if (!user || !user.is_active || !device || device.revoked_at !== null || device.user_id !== user.id) {
-          res.status(401).json({ error: 'Invalid or revoked session' })
-          return
-        }
-
-        touchDevice(device.id).catch(() => {})
-        req.user = {
-          id: user.id,
-          email: user.email,
-          name: user.name,
-          role: user.role,
-          must_change_password: user.must_change_password
-        }
-        req.device = device
-        req.authType = 'jwt'
-        next()
+      if (!user || !user.is_active || !device || device.revoked_at !== null || device.user_id !== user.id) {
+        res.status(401).json({ error: 'Invalid or revoked session' })
         return
-      }
-    }
-
-    // 2. Fallback to legacy device Bearer token only when enabled
-    if (isLegacyDeviceAuthEnabled()) {
-      const tokenHash = hashToken(rawToken)
-      const device = await getDeviceByTokenHash(tokenHash)
-
-      if (!device || device.revoked_at !== null) {
-        res.status(401).json({ error: 'Invalid or revoked device token' })
-        return
-      }
-
-      if (device.user_id && !isUsingMemoryFallback()) {
-        const user = await getUserById(device.user_id)
-        if (!user || !user.is_active) {
-          res.status(401).json({ error: 'Invalid or revoked device token' })
-          return
-        }
-        req.user = {
-          id: user.id,
-          email: user.email,
-          name: user.name,
-          role: user.role,
-          must_change_password: user.must_change_password
-        }
       }
 
       touchDevice(device.id).catch(() => {})
+      req.user = {
+        id: user.id,
+        email: user.email,
+        name: user.name,
+        role: user.role,
+        must_change_password: user.must_change_password
+      }
       req.device = device
-      req.authType = 'legacy_device'
+      req.authType = 'jwt'
       next()
       return
     }
