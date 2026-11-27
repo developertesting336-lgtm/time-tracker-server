@@ -3,14 +3,23 @@
 
 import express, { NextFunction, Request, Response, Router } from 'express'
 import { getUserById, isUsingMemoryFallback } from '../db.js'
-import { getScreenshotMaxBytes } from '../config.js'
+import { getScreenshotMaxBytes, getScreenshotSignedUrlTtlSeconds } from '../config.js'
 import { AuthenticatedRequest, requireAuth, requireRole } from '../middleware/auth.js'
-import { UpdateScreenshotSettingsSchema, UuidSchema } from '../types.js'
 import {
+  ListScreenshotsQuerySchema,
+  UpdateScreenshotSettingsSchema,
+  UuidSchema
+} from '../types.js'
+import { parseUtcDateRange } from '../services/reportsService.js'
+import {
+  canViewScreenshot,
+  deleteScreenshotRow,
   getScreenshotById,
   getTimeEntryForScreenshot,
   getUserScreenshotSettings,
   insertScreenshotRecord,
+  listScreenshots,
+  logScreenshotAccess,
   recordUserScreenshotConsent,
   upsertAdminScreenshotSettings
 } from '../services/screenshotsService.js'
@@ -306,6 +315,148 @@ screenshotsRouter.post(
         err instanceof Error ? err.message : String(err)
       )
       res.status(500).json({ error: 'Failed to upload screenshot' })
+    }
+  }
+)
+
+screenshotsRouter.get(
+  '/screenshots',
+  requireAuth,
+  async (req: AuthenticatedRequest, res: Response): Promise<void> => {
+    if (isUsingMemoryFallback()) {
+      res.status(503).json({ error: 'Screenshots require PostgreSQL' })
+      return
+    }
+    if (!req.user) {
+      res.status(401).json({ error: 'User authentication required' })
+      return
+    }
+
+    const parsed = ListScreenshotsQuerySchema.safeParse(req.query)
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid query parameters', details: parsed.error.format() })
+      return
+    }
+
+    const range = parseUtcDateRange(parsed.data.from, parsed.data.to)
+    if (!range.ok) {
+      res.status(400).json({ error: range.error })
+      return
+    }
+
+    try {
+      const result = await listScreenshots({
+        viewerId: req.user.id,
+        viewerRole: req.user.role,
+        entryId: parsed.data.entry_id,
+        userId: parsed.data.user_id,
+        from: range.from,
+        to: range.to,
+        limit: parsed.data.limit,
+        offset: parsed.data.offset
+      })
+      res.json(result)
+    } catch (err) {
+      console.error(
+        '[screenshotsRoutes] GET /screenshots error:',
+        err instanceof Error ? err.message : String(err)
+      )
+      res.status(500).json({ error: 'Failed to list screenshots' })
+    }
+  }
+)
+
+screenshotsRouter.get(
+  '/screenshots/:id/url',
+  requireAuth,
+  async (req: AuthenticatedRequest, res: Response): Promise<void> => {
+    if (isUsingMemoryFallback()) {
+      res.status(503).json({ error: 'Screenshots require PostgreSQL' })
+      return
+    }
+    if (!req.user) {
+      res.status(401).json({ error: 'User authentication required' })
+      return
+    }
+
+    const idResult = UuidSchema.safeParse(req.params.id)
+    if (!idResult.success) {
+      res.status(400).json({ error: 'Invalid screenshot ID' })
+      return
+    }
+
+    try {
+      const screenshot = await getScreenshotById(idResult.data)
+      if (!screenshot) {
+        res.status(404).json({ error: 'Screenshot not found' })
+        return
+      }
+
+      const allowed = await canViewScreenshot(req.user.id, req.user.role, screenshot.user_id)
+      if (!allowed) {
+        res.status(403).json({ error: 'Forbidden' })
+        return
+      }
+
+      const ttl = getScreenshotSignedUrlTtlSeconds()
+      const url = await getScreenshotStorage().createSignedUrl(screenshot.storage_path, ttl)
+      await logScreenshotAccess(screenshot.id, req.user.id, 'url')
+
+      res.json({ url, expires_in_seconds: ttl })
+    } catch (err) {
+      console.error(
+        '[screenshotsRoutes] GET /screenshots/:id/url error:',
+        err instanceof Error ? err.message : String(err)
+      )
+      res.status(500).json({ error: 'Failed to generate signed URL' })
+    }
+  }
+)
+
+screenshotsRouter.delete(
+  '/screenshots/:id',
+  requireAuth,
+  async (req: AuthenticatedRequest, res: Response): Promise<void> => {
+    if (isUsingMemoryFallback()) {
+      res.status(503).json({ error: 'Screenshots require PostgreSQL' })
+      return
+    }
+    if (!req.user) {
+      res.status(401).json({ error: 'User authentication required' })
+      return
+    }
+
+    const idResult = UuidSchema.safeParse(req.params.id)
+    if (!idResult.success) {
+      res.status(400).json({ error: 'Invalid screenshot ID' })
+      return
+    }
+
+    try {
+      const screenshot = await getScreenshotById(idResult.data)
+      if (!screenshot) {
+        res.status(404).json({ error: 'Screenshot not found' })
+        return
+      }
+
+      const isOwner = screenshot.user_id === req.user.id
+      const isAdmin = req.user.role === 'admin'
+      if (!isOwner && !isAdmin) {
+        res.status(403).json({ error: 'Forbidden' })
+        return
+      }
+
+      await logScreenshotAccess(screenshot.id, req.user.id, 'delete')
+      await getScreenshotStorage().delete(screenshot.storage_path)
+      await deleteScreenshotRow(screenshot.id)
+
+      res.json({ success: true })
+    } catch (err) {
+      console.error(
+        '[screenshotsRoutes] DELETE /screenshots/:id error:',
+        err instanceof Error ? err.message : String(err)
+      )
+      res.status(500).json({ error: 'Failed to delete screenshot' })
     }
   }
 )

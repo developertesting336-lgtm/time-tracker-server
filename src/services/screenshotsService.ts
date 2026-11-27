@@ -3,6 +3,7 @@
 
 import { getPool } from '../db.js'
 import { getScreenshotConsentVersion } from '../config.js'
+import type { UserRole } from '../types.js'
 
 export interface ScreenshotSettingsView {
   enabled: boolean
@@ -160,4 +161,115 @@ export async function insertScreenshotRecord(params: {
   }
   const existing = await getScreenshotById(params.id)
   return { row: existing!, inserted: false }
+}
+
+export async function canViewScreenshot(
+  viewerId: string,
+  viewerRole: UserRole,
+  targetUserId: string
+): Promise<boolean> {
+  if (viewerRole === 'admin') return true
+  if (viewerRole === 'employee') return viewerId === targetUserId
+  // manager: only users in projects they manage
+  const pool = getPool()!
+  const res = await pool.query(
+    `SELECT 1
+     FROM project_members pm_mgr
+     JOIN project_members pm_usr ON pm_usr.project_id = pm_mgr.project_id
+     WHERE pm_mgr.user_id = $1
+       AND pm_mgr.role_in_project = 'manager'
+       AND pm_usr.user_id = $2
+     LIMIT 1`,
+    [viewerId, targetUserId]
+  )
+  return (res.rowCount ?? 0) > 0
+}
+
+export async function listScreenshots(filter: {
+  viewerId: string
+  viewerRole: UserRole
+  entryId?: string
+  userId?: string
+  from: Date
+  to: Date
+  limit: number
+  offset: number
+}) {
+  const pool = getPool()!
+  const conditions: string[] = ['s.captured_at >= $1', 's.captured_at <= $2']
+  const params: unknown[] = [filter.from.toISOString(), filter.to.toISOString()]
+
+  if (filter.entryId) {
+    params.push(filter.entryId)
+    conditions.push(`s.entry_id = $${params.length}`)
+  }
+  if (filter.userId) {
+    params.push(filter.userId)
+    conditions.push(`s.user_id = $${params.length}`)
+  }
+
+  if (filter.viewerRole === 'employee') {
+    params.push(filter.viewerId)
+    conditions.push(`s.user_id = $${params.length}`)
+  } else if (filter.viewerRole === 'manager') {
+    params.push(filter.viewerId)
+    conditions.push(
+      `EXISTS (
+        SELECT 1
+        FROM project_members pm_mgr
+        JOIN project_members pm_usr ON pm_usr.project_id = pm_mgr.project_id
+        WHERE pm_mgr.user_id = $${params.length}
+          AND pm_mgr.role_in_project = 'manager'
+          AND pm_usr.user_id = s.user_id
+      )`
+    )
+  }
+
+  const whereSql = `WHERE ${conditions.join(' AND ')}`
+  const limitParam = `$${params.length + 1}`
+  const offsetParam = `$${params.length + 2}`
+
+  const [countRes, rowsRes] = await Promise.all([
+    pool.query<{ total: number }>(
+      `SELECT COUNT(*)::int AS total FROM screenshots s ${whereSql}`,
+      params
+    ),
+    pool.query(
+      `SELECT s.id, s.entry_id, s.user_id, u.name AS user_name, s.captured_at,
+              s.size_bytes, s.width, s.height, s.created_at
+       FROM screenshots s
+       LEFT JOIN users u ON u.id = s.user_id
+       ${whereSql}
+       ORDER BY s.captured_at DESC
+       LIMIT ${limitParam} OFFSET ${offsetParam}`,
+      [...params, filter.limit, filter.offset]
+    )
+  ])
+
+  return {
+    from: filter.from.toISOString(),
+    to: filter.to.toISOString(),
+    total: Number(countRes.rows[0]?.total ?? 0),
+    limit: filter.limit,
+    offset: filter.offset,
+    items: rowsRes.rows
+  }
+}
+
+export async function logScreenshotAccess(
+  screenshotId: string,
+  viewerUserId: string,
+  action: 'url' | 'delete'
+): Promise<void> {
+  const pool = getPool()!
+  await pool.query(
+    `INSERT INTO screenshot_access_log (screenshot_id, viewer_user_id, action)
+     VALUES ($1, $2, $3)`,
+    [screenshotId, viewerUserId, action]
+  )
+}
+
+export async function deleteScreenshotRow(id: string): Promise<void> {
+  const pool = getPool()!
+  await pool.query(`DELETE FROM screenshots WHERE id = $1`, [id])
 }
