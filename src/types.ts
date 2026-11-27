@@ -150,6 +150,11 @@ export const ReportsQuerySchema = z.object({
   offset: z.coerce.number().int().min(0).optional().default(0)
 })
 
+export const UpdateScreenshotSettingsSchema = z.object({
+  enabled: z.boolean(),
+  interval_minutes: z.number().int().min(5).max(60).optional()
+})
+
 export interface UserRecord {
   id: string
   email: string

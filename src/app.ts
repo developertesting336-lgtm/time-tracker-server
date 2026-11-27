@@ -11,6 +11,7 @@ import { syncRouter } from './routes/syncRoutes.js'
 import { entriesRouter } from './routes/entriesRoutes.js'
 import { projectsRouter } from './routes/projectsRoutes.js'
 import { usersRouter } from './routes/usersRoutes.js'
+import { screenshotsRouter } from './routes/screenshotsRoutes.js'
 import { isUsingMemoryFallback } from './db.js'
 
 export function createApp(): Express {
@@ -50,6 +51,7 @@ export function createApp(): Express {
   app.use('/api', entriesRouter)
   app.use('/api', projectsRouter)
   app.use('/api', usersRouter)
+  app.use('/api', screenshotsRouter)
 
   return app
 }
