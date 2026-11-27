@@ -207,6 +207,16 @@ export const MIGRATIONS: Migration[] = [
         END IF;
       END $$;
     `
+  },
+  {
+    version: 5,
+    name: 'reporting_indexes',
+    sql: `
+      CREATE INDEX IF NOT EXISTS idx_time_entries_started_at ON time_entries(started_at);
+      CREATE INDEX IF NOT EXISTS idx_time_entries_project_started ON time_entries(project_id, started_at);
+      CREATE INDEX IF NOT EXISTS idx_time_entries_user_started ON time_entries(user_id, started_at);
+      CREATE INDEX IF NOT EXISTS idx_time_entries_open_status ON time_entries(status) WHERE status IN ('running', 'paused');
+    `
   }
 ]
 
