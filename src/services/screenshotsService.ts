@@ -2,7 +2,8 @@
 // Database operations for screenshot settings, consent, metadata, access logging, and retention.
 
 import { getPool } from '../db.js'
-import { getScreenshotConsentVersion } from '../config.js'
+import { getScreenshotConsentVersion, getScreenshotRetentionDays } from '../config.js'
+import { getScreenshotStorage } from './screenshotStorage.js'
 import type { UserRole } from '../types.js'
 
 export interface ScreenshotSettingsView {
@@ -272,4 +273,71 @@ export async function logScreenshotAccess(
 export async function deleteScreenshotRow(id: string): Promise<void> {
   const pool = getPool()!
   await pool.query(`DELETE FROM screenshots WHERE id = $1`, [id])
+}
+
+export async function purgeExpiredScreenshots(
+  retentionDays: number = getScreenshotRetentionDays(),
+  batchSize: number = 100
+): Promise<{ deletedCount: number }> {
+  const pool = getPool()!
+  const storage = getScreenshotStorage()
+  let deletedCount = 0
+
+  while (true) {
+    const batchRes = await pool.query<{ id: string; storage_path: string }>(
+      `SELECT id, storage_path
+       FROM screenshots
+       WHERE captured_at < NOW() - make_interval(days => $1)
+       ORDER BY captured_at ASC
+       LIMIT $2`,
+      [retentionDays, batchSize]
+    )
+
+    if (batchRes.rows.length === 0) break
+
+    for (const row of batchRes.rows) {
+      await storage.delete(row.storage_path)
+    }
+
+    const ids = batchRes.rows.map((r) => r.id)
+    await pool.query(`DELETE FROM screenshots WHERE id = ANY($1::uuid[])`, [ids])
+    deletedCount += ids.length
+
+    if (batchRes.rows.length < batchSize) break
+  }
+
+  return { deletedCount }
+}
+
+export async function deleteUserScreenshots(
+  userId: string,
+  batchSize: number = 100
+): Promise<{ deletedCount: number }> {
+  const pool = getPool()!
+  const storage = getScreenshotStorage()
+  let deletedCount = 0
+
+  while (true) {
+    const batchRes = await pool.query<{ id: string; storage_path: string }>(
+      `SELECT id, storage_path
+       FROM screenshots
+       WHERE user_id = $1
+       LIMIT $2`,
+      [userId, batchSize]
+    )
+
+    if (batchRes.rows.length === 0) break
+
+    for (const row of batchRes.rows) {
+      await storage.delete(row.storage_path)
+    }
+
+    const ids = batchRes.rows.map((r) => r.id)
+    await pool.query(`DELETE FROM screenshots WHERE id = ANY($1::uuid[])`, [ids])
+    deletedCount += ids.length
+
+    if (batchRes.rows.length < batchSize) break
+  }
+
+  return { deletedCount }
 }

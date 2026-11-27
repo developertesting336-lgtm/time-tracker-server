@@ -17,6 +17,7 @@ import {
   updateUser
 } from '../db.js'
 import { hashPassword } from '../services/authService.js'
+import { deleteUserScreenshots } from '../services/screenshotsService.js'
 import { AuthenticatedRequest, requireAuth, requireRole } from '../middleware/auth.js'
 
 export const usersRouter = Router()
@@ -105,6 +106,9 @@ usersRouter.patch('/users/:id', async (req: AuthenticatedRequest, res: Response)
     if (!updated) {
       res.status(404).json({ error: 'User not found' })
       return
+    }
+    if (parseResult.data.is_active === false) {
+      await deleteUserScreenshots(targetId)
     }
     res.json({ user: updated })
   } catch (err) {

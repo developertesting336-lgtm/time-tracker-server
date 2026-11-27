@@ -10,7 +10,8 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "seed:dev": "tsx scripts/seed-dev.ts",
-    "create-admin": "tsx scripts/create-admin.ts"
+    "create-admin": "tsx scripts/create-admin.ts",
+    "purge-screenshots": "tsx scripts/purge-screenshots.ts"
   },
   "dependencies": {
     "argon2": "^0.45.2",
