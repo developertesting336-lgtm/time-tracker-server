@@ -2,7 +2,11 @@
 // Database operations for screenshot settings, consent, metadata, access logging, and retention.
 
 import { getPool } from '../db.js'
-import { getScreenshotConsentVersion, getScreenshotRetentionDays } from '../config.js'
+import {
+  getScreenshotConsentVersion,
+  getScreenshotMaxPerUser,
+  getScreenshotRetentionDays
+} from '../config.js'
 import { getScreenshotStorage } from './screenshotStorage.js'
 import type { UserRole } from '../types.js'
 
@@ -129,7 +133,13 @@ export async function getTimeEntryForScreenshot(entryId: string): Promise<{
   return res.rows[0] ?? null
 }
 
-export async function insertScreenshotRecord(params: {
+export type InsertScreenshotWithCapResult =
+  | { status: 'inserted'; row: ScreenshotRecord }
+  | { status: 'deduplicated'; row: ScreenshotRecord }
+  | { status: 'forbidden_existing' }
+  | { status: 'limit_reached'; count: number; max: number }
+
+export async function insertScreenshotWithCapAndUpload(params: {
   id: string
   entryId: string
   userId: string
@@ -138,30 +148,131 @@ export async function insertScreenshotRecord(params: {
   sizeBytes: number
   width: number | null
   height: number | null
-}): Promise<{ row: ScreenshotRecord; inserted: boolean }> {
+  imageBuffer: Buffer
+  requestId?: string | null
+  maxPerUser?: number
+}): Promise<InsertScreenshotWithCapResult> {
   const pool = getPool()!
-  const res = await pool.query<ScreenshotRecord>(
-    `INSERT INTO screenshots (
-       id, entry_id, user_id, captured_at, storage_path, size_bytes, width, height
-     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-     ON CONFLICT (id) DO NOTHING
-     RETURNING id, entry_id, user_id, captured_at, storage_path, size_bytes, width, height, created_at`,
-    [
-      params.id,
-      params.entryId,
-      params.userId,
-      params.capturedAt.toISOString(),
-      params.storagePath,
-      params.sizeBytes,
-      params.width,
-      params.height
-    ]
-  )
-  if (res.rows[0]) {
-    return { row: res.rows[0], inserted: true }
+  const max = params.maxPerUser ?? getScreenshotMaxPerUser()
+  const client = await pool.connect()
+
+  try {
+    await client.query('BEGIN')
+    await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [params.userId])
+
+    const existingRes = await client.query<ScreenshotRecord>(
+      `SELECT id, entry_id, user_id, captured_at, storage_path, size_bytes, width, height, created_at
+       FROM screenshots WHERE id = $1 LIMIT 1`,
+      [params.id]
+    )
+    if (existingRes.rows[0]) {
+      const existing = existingRes.rows[0]
+      await client.query('COMMIT')
+      if (existing.user_id !== params.userId) {
+        return { status: 'forbidden_existing' }
+      }
+      return { status: 'deduplicated', row: existing }
+    }
+
+    const countRes = await client.query<{ count: number }>(
+      `SELECT COUNT(*)::int AS count FROM screenshots WHERE user_id = $1`,
+      [params.userId]
+    )
+    const count = Number(countRes.rows[0]?.count ?? 0)
+
+    if (count + 1 > max) {
+      if (params.requestId) {
+        await client.query(
+          `UPDATE screenshot_requests
+           SET status = 'failed', failure_reason = 'LIMIT_REACHED', completed_at = NOW()
+           WHERE id = $1 AND user_id = $2 AND status = 'pending'`,
+          [params.requestId, params.userId]
+        )
+      }
+      await client.query('COMMIT')
+      return { status: 'limit_reached', count, max }
+    }
+
+    const insertRes = await client.query<ScreenshotRecord>(
+      `INSERT INTO screenshots (
+         id, entry_id, user_id, captured_at, storage_path, size_bytes, width, height
+       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+       RETURNING id, entry_id, user_id, captured_at, storage_path, size_bytes, width, height, created_at`,
+      [
+        params.id,
+        params.entryId,
+        params.userId,
+        params.capturedAt.toISOString(),
+        params.storagePath,
+        params.sizeBytes,
+        params.width,
+        params.height
+      ]
+    )
+
+    await getScreenshotStorage().upload(params.storagePath, params.imageBuffer, 'image/jpeg')
+
+    if (params.requestId) {
+      await client.query(
+        `UPDATE screenshot_requests
+         SET status = 'completed', screenshot_id = $1, completed_at = NOW()
+         WHERE id = $2 AND user_id = $3 AND status = 'pending'`,
+        [params.id, params.requestId, params.userId]
+      )
+    }
+
+    await client.query('COMMIT')
+    return { status: 'inserted', row: insertRes.rows[0] }
+  } catch (err) {
+    try {
+      await client.query('ROLLBACK')
+    } catch {
+      // ignore rollback error
+    }
+    throw err
+  } finally {
+    client.release()
   }
-  const existing = await getScreenshotById(params.id)
-  return { row: existing!, inserted: false }
+}
+
+export async function bulkDeleteScreenshots(params: {
+  userId: string
+  actorUserId: string
+  ids?: string[]
+  oldest?: number
+}): Promise<string[]> {
+  const pool = getPool()!
+  const storage = getScreenshotStorage()
+
+  let rows: Array<{ id: string; storage_path: string }> = []
+  if (params.ids && params.ids.length > 0) {
+    const res = await pool.query<{ id: string; storage_path: string }>(
+      `SELECT id, storage_path
+       FROM screenshots
+       WHERE user_id = $1 AND id = ANY($2::uuid[])
+       ORDER BY captured_at ASC, created_at ASC`,
+      [params.userId, params.ids]
+    )
+    rows = res.rows
+  } else if (params.oldest && params.oldest > 0) {
+    const res = await pool.query<{ id: string; storage_path: string }>(
+      `SELECT id, storage_path
+       FROM screenshots
+       WHERE user_id = $1
+       ORDER BY captured_at ASC, created_at ASC
+       LIMIT $2`,
+      [params.userId, params.oldest]
+    )
+    rows = res.rows
+  }
+
+  for (const row of rows) {
+    await logScreenshotAccess(row.id, params.actorUserId, 'delete')
+    await storage.delete(row.storage_path)
+    await deleteScreenshotRow(row.id)
+  }
+
+  return rows.map((r) => r.id)
 }
 
 export async function canViewScreenshot(

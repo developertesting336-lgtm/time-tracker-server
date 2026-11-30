@@ -13,6 +13,7 @@ import {
 } from '../types.js'
 import { parseUtcDateRange } from '../services/reportsService.js'
 import {
+  bulkDeleteScreenshots,
   canViewScreenshot,
   createOrReuseScreenshotRequest,
   deleteScreenshotRow,
@@ -21,7 +22,7 @@ import {
   getScreenshotRequestById,
   getTimeEntryForScreenshot,
   getUserScreenshotSettings,
-  insertScreenshotRecord,
+  insertScreenshotWithCapAndUpload,
   listScreenshots,
   logScreenshotAccess,
   recordUserScreenshotConsent,
@@ -405,6 +406,26 @@ screenshotsRouter.post(
         return
       }
 
+      const rawRequestId = readMetaParam(req, 'request_id', 'x-request-id')
+      let requestId: string | null = null
+      if (rawRequestId !== undefined) {
+        const reqIdResult = UuidSchema.safeParse(rawRequestId)
+        if (!reqIdResult.success) {
+          res.status(400).json({ error: 'Invalid request_id' })
+          return
+        }
+        const shotRequest = await getScreenshotRequestById(reqIdResult.data)
+        if (!shotRequest) {
+          res.status(404).json({ error: 'Screenshot request not found' })
+          return
+        }
+        if (shotRequest.user_id !== req.user.id) {
+          res.status(403).json({ error: 'Screenshot request belongs to another user' })
+          return
+        }
+        requestId = reqIdResult.data
+      }
+
       // 5. Validate parent entry ownership, open status, and captured_at window
       const entry = await getTimeEntryForScreenshot(entryId)
       if (!entry) {
@@ -434,11 +455,9 @@ screenshotsRouter.post(
         return
       }
 
-      // 6. Upload to private storage and persist metadata row
+      // 6. Enforce per-user cap under advisory lock, upload to storage, and persist row
       const storagePath = buildScreenshotStoragePath(req.user.id, capturedAt, screenshotId)
-      await getScreenshotStorage().upload(storagePath, req.body, 'image/jpeg')
-
-      const { row, inserted } = await insertScreenshotRecord({
+      const outcome = await insertScreenshotWithCapAndUpload({
         id: screenshotId,
         entryId,
         userId: req.user.id,
@@ -446,13 +465,30 @@ screenshotsRouter.post(
         storagePath,
         sizeBytes: req.body.length,
         width,
-        height
+        height,
+        imageBuffer: req.body,
+        requestId
       })
 
-      res.status(inserted ? 201 : 200).json({
-        screenshot: row,
-        ...(inserted ? {} : { deduplicated: true })
-      })
+      if (outcome.status === 'forbidden_existing') {
+        res.status(403).json({ error: 'Screenshot ID belongs to another user' })
+        return
+      }
+      if (outcome.status === 'deduplicated') {
+        res.status(200).json({ screenshot: outcome.row, deduplicated: true })
+        return
+      }
+      if (outcome.status === 'limit_reached') {
+        res.status(409).json({
+          code: 'LIMIT_REACHED',
+          count: outcome.count,
+          max: outcome.max,
+          message: `Screenshot limit reached (${outcome.count}/${outcome.max})`
+        })
+        return
+      }
+
+      res.status(201).json({ screenshot: outcome.row })
     } catch (err) {
       console.error(
         '[screenshotsRoutes] POST /screenshots/:id error:',
@@ -553,6 +589,87 @@ screenshotsRouter.get(
         err instanceof Error ? err.message : String(err)
       )
       res.status(500).json({ error: 'Failed to generate signed URL' })
+    }
+  }
+)
+
+screenshotsRouter.delete(
+  '/screenshots',
+  requireAuth,
+  async (req: AuthenticatedRequest, res: Response): Promise<void> => {
+    if (isUsingMemoryFallback()) {
+      res.status(503).json({ error: 'Screenshots require PostgreSQL' })
+      return
+    }
+    if (!req.user) {
+      res.status(401).json({ error: 'User authentication required' })
+      return
+    }
+
+    const userIdResult = UuidSchema.safeParse(req.query.user_id)
+    if (!userIdResult.success) {
+      res.status(400).json({ error: 'Valid user_id query parameter is required' })
+      return
+    }
+    const targetUserId = userIdResult.data
+
+    const isOwner = targetUserId === req.user.id
+    const isAdmin = req.user.role === 'admin'
+    if (!isOwner && !isAdmin) {
+      res.status(403).json({ error: 'Forbidden' })
+      return
+    }
+
+    const rawIds = typeof req.query.ids === 'string' ? req.query.ids.trim() : undefined
+    const rawOldest = typeof req.query.oldest === 'string' ? req.query.oldest.trim() : undefined
+
+    if ((rawIds && rawOldest) || (!rawIds && !rawOldest)) {
+      res.status(400).json({ error: 'Provide either ids or oldest query parameter' })
+      return
+    }
+
+    let ids: string[] | undefined
+    let oldest: number | undefined
+
+    if (rawIds) {
+      const parts = rawIds
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean)
+      if (parts.length === 0 || parts.length > 200) {
+        res.status(400).json({ error: 'ids must contain between 1 and 200 UUIDs' })
+        return
+      }
+      for (const id of parts) {
+        if (!UuidSchema.safeParse(id).success) {
+          res.status(400).json({ error: `Invalid screenshot ID in ids: ${id}` })
+          return
+        }
+      }
+      ids = parts
+    } else if (rawOldest) {
+      const n = Number(rawOldest)
+      if (!Number.isInteger(n) || n < 1 || n > 200) {
+        res.status(400).json({ error: 'oldest must be an integer between 1 and 200' })
+        return
+      }
+      oldest = n
+    }
+
+    try {
+      const deletedIds = await bulkDeleteScreenshots({
+        userId: targetUserId,
+        actorUserId: req.user.id,
+        ids,
+        oldest
+      })
+      res.json({ success: true, deleted_count: deletedIds.length, deleted_ids: deletedIds })
+    } catch (err) {
+      console.error(
+        '[screenshotsRoutes] DELETE /screenshots error:',
+        err instanceof Error ? err.message : String(err)
+      )
+      res.status(500).json({ error: 'Failed to bulk delete screenshots' })
     }
   }
 )
