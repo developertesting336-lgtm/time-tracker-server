@@ -35,7 +35,7 @@ function parseReportFilter(
     return null
   }
 
-  const range = parseUtcDateRange(parsed.data.from, parsed.data.to)
+  const range = parseUtcDateRange(parsed.data.from, parsed.data.to, parsed.data.tz)
   if (!range.ok) {
     res.status(400).json({ error: range.error })
     return null

@@ -1899,4 +1899,288 @@ describe('PostgreSQL Migrations (real Postgres)', () => {
 
     setScreenshotStorageForTest(null)
   }, 45_000)
+
+  it('includes open-entry input buckets, avoids double counting on stop, respects manager scoping, and supports IANA tz (+05:30)', async () => {
+    const app = createApp()
+    const pool = getPool()!
+    const adminEmail = `open-inputs-admin-${Date.now()}@example.com`
+    const adminPassword = 'TempPassword123!'
+    const adminHash = await hashPassword(adminPassword)
+    await pool.query(
+      `INSERT INTO users (email, name, password_hash, role, must_change_password)
+       VALUES ($1, 'Reports Admin', $2, 'admin', false)`,
+      [adminEmail, adminHash]
+    )
+
+    const adminLogin = await request(app)
+      .post('/api/auth/login')
+      .send({
+        email: adminEmail,
+        password: adminPassword,
+        device: { name: 'Reports Admin PC', platform: 'win32' }
+      })
+    expect(adminLogin.status).toBe(200)
+    const adminTok = adminLogin.body.access_token
+
+    const empRes = await request(app)
+      .post('/api/users')
+      .set('Authorization', `Bearer ${adminTok}`)
+      .send({
+        email: `open-inputs-emp-${Date.now()}@example.com`,
+        name: 'Open Inputs Emp',
+        role: 'employee',
+        temporary_password: 'TempPassword123!'
+      })
+    expect(empRes.status).toBe(201)
+    const empId = empRes.body.user.id
+
+    const otherEmpRes = await request(app)
+      .post('/api/users')
+      .set('Authorization', `Bearer ${adminTok}`)
+      .send({
+        email: `open-inputs-other-${Date.now()}@example.com`,
+        name: 'Other Scoped Emp',
+        role: 'employee',
+        temporary_password: 'TempPassword123!'
+      })
+    expect(otherEmpRes.status).toBe(201)
+    const otherEmpId = otherEmpRes.body.user.id
+
+    const mgrRes = await request(app)
+      .post('/api/users')
+      .set('Authorization', `Bearer ${adminTok}`)
+      .send({
+        email: `open-inputs-mgr-${Date.now()}@example.com`,
+        name: 'Scoped Manager',
+        role: 'manager',
+        temporary_password: 'TempPassword123!'
+      })
+    expect(mgrRes.status).toBe(201)
+    const mgrId = mgrRes.body.user.id
+
+    // Clear must_change_password for test logins
+    await pool.query('UPDATE users SET must_change_password = false WHERE id = ANY($1::uuid[])', [
+      [empId, otherEmpId, mgrId]
+    ])
+
+    const [empLogin, otherLogin, mgrLogin] = await Promise.all([
+      request(app)
+        .post('/api/auth/login')
+        .send({
+          email: empRes.body.user.email,
+          password: 'TempPassword123!',
+          device: { name: 'Emp PC' }
+        }),
+      request(app)
+        .post('/api/auth/login')
+        .send({
+          email: otherEmpRes.body.user.email,
+          password: 'TempPassword123!',
+          device: { name: 'Other PC' }
+        }),
+      request(app)
+        .post('/api/auth/login')
+        .send({
+          email: mgrRes.body.user.email,
+          password: 'TempPassword123!',
+          device: { name: 'Mgr PC' }
+        })
+    ])
+
+    const empTok = empLogin.body.access_token
+    const otherTok = otherLogin.body.access_token
+    const mgrTok = mgrLogin.body.access_token
+
+    const projRes = await request(app)
+      .post('/api/projects')
+      .set('Authorization', `Bearer ${adminTok}`)
+      .send({ name: `Managed Report Proj ${Date.now()}` })
+    expect(projRes.status).toBe(201)
+    const managedProjId = projRes.body.project.id
+
+    await request(app)
+      .post(`/api/projects/${managedProjId}/members`)
+      .set('Authorization', `Bearer ${adminTok}`)
+      .send({ user_id: mgrId, role_in_project: 'manager' })
+    await request(app)
+      .post(`/api/projects/${managedProjId}/members`)
+      .set('Authorization', `Bearer ${adminTok}`)
+      .send({ user_id: empId, role_in_project: 'member' })
+
+    // (a) Open entry started before today's UTC start (overlap rule) with input buckets
+    const openEntryId = crypto.randomUUID()
+    const bucket1Id = crypto.randomUUID()
+    const bucket1Start = new Date().toISOString()
+    const yesterdayIso = new Date(Date.now() - 25 * 3600_000).toISOString()
+    const todayIso = new Date().toISOString().slice(0, 10)
+
+    const pushOpen = await request(app)
+      .post('/api/sync/push')
+      .set('Authorization', `Bearer ${empTok}`)
+      .send({
+        entries: [
+          {
+            id: openEntryId,
+            project_id: managedProjId,
+            started_at: yesterdayIso,
+            ended_at: null,
+            duration_ms: 0,
+            status: 'running',
+            updated_at: bucket1Start,
+            activity_segments: []
+          }
+        ],
+        input_buckets: [
+          {
+            id: bucket1Id,
+            entry_id: openEntryId,
+            bucket_start: bucket1Start,
+            key_count: 42,
+            click_count: 15,
+            mouse_active_seconds: 20
+          }
+        ]
+      })
+    expect(pushOpen.status).toBe(200)
+
+    // Unmanaged entry for otherEmpId (should NOT appear in manager's report)
+    const otherEntryId = crypto.randomUUID()
+    await request(app)
+      .post('/api/sync/push')
+      .set('Authorization', `Bearer ${otherTok}`)
+      .send({
+        entries: [
+          {
+            id: otherEntryId,
+            project_id: `personal_${otherEmpId}`,
+            started_at: new Date().toISOString(),
+            ended_at: null,
+            duration_ms: 0,
+            status: 'running',
+            updated_at: new Date().toISOString(),
+            activity_segments: []
+          }
+        ],
+        input_buckets: [
+          {
+            id: crypto.randomUUID(),
+            entry_id: otherEntryId,
+            bucket_start: new Date().toISOString(),
+            key_count: 99,
+            click_count: 88,
+            mouse_active_seconds: 77
+          }
+        ]
+      })
+
+    const byUserOpen = await request(app)
+      .get(`/api/reports/by-user?from=${todayIso}&to=${todayIso}&user_id=${empId}`)
+      .set('Authorization', `Bearer ${adminTok}`)
+    expect(byUserOpen.status).toBe(200)
+    expect(byUserOpen.body.items).toHaveLength(1)
+    expect(byUserOpen.body.items[0].entry_count).toBe(0)
+    expect(byUserOpen.body.items[0].total_duration_ms).toBe(0)
+    expect(byUserOpen.body.items[0].input_totals).toEqual({
+      key_count: 42,
+      click_count: 15,
+      mouse_active_seconds: 20
+    })
+
+    const summaryOpen = await request(app)
+      .get(`/api/reports/summary?from=${todayIso}&to=${todayIso}&user_id=${empId}`)
+      .set('Authorization', `Bearer ${adminTok}`)
+    expect(summaryOpen.status).toBe(200)
+    expect(summaryOpen.body.totals.entry_count).toBe(0)
+    expect(summaryOpen.body.totals.total_duration_ms).toBe(0)
+    expect(summaryOpen.body.totals.input_totals).toEqual({
+      key_count: 42,
+      click_count: 15,
+      mouse_active_seconds: 20
+    })
+
+    // (b) & (c) Stop the open entry and re-push same bucket + verify no double counting
+    const stoppedEndIso = new Date().toISOString()
+    const from2DaysAgo = new Date(Date.now() - 48 * 3600_000).toISOString().slice(0, 10)
+    await request(app)
+      .post('/api/sync/push')
+      .set('Authorization', `Bearer ${empTok}`)
+      .send({
+        entries: [
+          {
+            id: openEntryId,
+            project_id: managedProjId,
+            started_at: yesterdayIso,
+            ended_at: stoppedEndIso,
+            duration_ms: 60_000,
+            status: 'stopped',
+            updated_at: stoppedEndIso,
+            activity_segments: []
+          }
+        ],
+        input_buckets: [
+          {
+            id: bucket1Id,
+            entry_id: openEntryId,
+            bucket_start: bucket1Start,
+            key_count: 42,
+            click_count: 15,
+            mouse_active_seconds: 20
+          }
+        ]
+      })
+
+    const byUserClosed = await request(app)
+      .get(`/api/reports/by-user?from=${from2DaysAgo}&to=${todayIso}&user_id=${empId}`)
+      .set('Authorization', `Bearer ${adminTok}`)
+    expect(byUserClosed.status).toBe(200)
+    expect(byUserClosed.body.items[0].entry_count).toBe(1)
+    expect(byUserClosed.body.items[0].total_duration_ms).toBe(60_000)
+    expect(byUserClosed.body.items[0].input_totals).toEqual({
+      key_count: 42,
+      click_count: 15,
+      mouse_active_seconds: 20
+    })
+
+    // (d) Manager scoping unchanged (sees empId on managedProjId, not otherEmpId)
+    const mgrByUser = await request(app)
+      .get(`/api/reports/by-user?from=${from2DaysAgo}&to=${todayIso}`)
+      .set('Authorization', `Bearer ${mgrTok}`)
+    expect(mgrByUser.status).toBe(200)
+    const mgrUserIds = mgrByUser.body.items.map((i: any) => i.user_id)
+    expect(mgrUserIds).toContain(empId)
+    expect(mgrUserIds).not.toContain(otherEmpId)
+
+    // (e) +05:30 timezone test: entry at 2026-11-29T19:30:00.000Z is 2026-11-30 01:00 IST
+    const istEntryId = crypto.randomUUID()
+    await request(app)
+      .post('/api/sync/push')
+      .set('Authorization', `Bearer ${empTok}`)
+      .send({
+        entries: [
+          {
+            id: istEntryId,
+            project_id: managedProjId,
+            started_at: '2026-11-29T19:30:00.000Z',
+            ended_at: '2026-11-29T19:45:00.000Z',
+            duration_ms: 900_000,
+            status: 'stopped',
+            updated_at: '2026-11-29T19:45:00.000Z',
+            activity_segments: []
+          }
+        ]
+      })
+
+    const istRes = await request(app)
+      .get(`/api/reports/by-user?from=2026-11-30&to=2026-11-30&tz=Asia%2FKolkata&user_id=${empId}`)
+      .set('Authorization', `Bearer ${adminTok}`)
+    expect(istRes.status).toBe(200)
+    expect(istRes.body.items).toHaveLength(1)
+    expect(istRes.body.items[0].total_duration_ms).toBe(900_000)
+
+    const utcRes = await request(app)
+      .get(`/api/reports/by-user?from=2026-11-30&to=2026-11-30&tz=UTC&user_id=${empId}`)
+      .set('Authorization', `Bearer ${adminTok}`)
+    expect(utcRes.status).toBe(200)
+    expect(utcRes.body.items).toHaveLength(0)
+  }, 30_000)
 })

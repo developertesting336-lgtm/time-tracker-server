@@ -18,4 +18,16 @@ describe('parseUtcDateRange', () => {
     const inverted = parseUtcDateRange('2026-11-10', '2026-11-01')
     expect(inverted.ok).toBe(false)
   })
+
+  it('converts date-only strings in IANA tz (+05:30) and rejects invalid tz', () => {
+    const ist = parseUtcDateRange('2026-11-30', '2026-11-30', 'Asia/Kolkata')
+    expect(ist.ok).toBe(true)
+    if (ist.ok) {
+      expect(ist.from.toISOString()).toBe('2026-11-29T18:30:00.000Z')
+      expect(ist.to.toISOString()).toBe('2026-11-30T18:29:59.999Z')
+    }
+
+    const badTz = parseUtcDateRange('2026-11-30', '2026-11-30', 'Invalid/Timezone_XYZ')
+    expect(badTz.ok).toBe(false)
+  })
 })

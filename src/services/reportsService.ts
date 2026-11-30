@@ -18,19 +18,75 @@ export interface ReportFilter {
   offset: number
 }
 
+export function isValidTimeZone(tz: string): boolean {
+  try {
+    Intl.DateTimeFormat(undefined, { timeZone: tz })
+    return true
+  } catch {
+    return false
+  }
+}
+
+function zonedWallTimeToUtc(
+  year: number,
+  month: number,
+  day: number,
+  hour: number,
+  minute: number,
+  second: number,
+  ms: number,
+  timeZone: string
+): Date {
+  const utcGuess = Date.UTC(year, month - 1, day, hour, minute, second, ms)
+  const formatter = new Intl.DateTimeFormat('en-US', {
+    timeZone,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false
+  })
+  const getOffsetMs = (ts: number): number => {
+    const parts = formatter.formatToParts(new Date(ts))
+    const map: Record<string, number> = {}
+    for (const p of parts) {
+      if (p.type !== 'literal') map[p.type] = Number(p.value)
+    }
+    const h = map.hour === 24 ? 0 : map.hour
+    const asUtc = Date.UTC(map.year, map.month - 1, map.day, h, map.minute, map.second, 0)
+    const tsRounded = Math.floor(ts / 1000) * 1000
+    return asUtc - tsRounded
+  }
+  const offset1 = getOffsetMs(utcGuess)
+  const candidate = utcGuess - offset1
+  const offset2 = getOffsetMs(candidate)
+  return new Date(utcGuess - offset2)
+}
+
 export function parseUtcDateRange(
   rawFrom?: string,
-  rawTo?: string
+  rawTo?: string,
+  rawTz: string = 'UTC'
 ): { ok: true; from: Date; to: Date } | { ok: false; error: string } {
+  const tz = rawTz.trim() || 'UTC'
+  if (!isValidTimeZone(tz)) {
+    return { ok: false, error: 'Invalid "tz" timezone (expected IANA timezone name)' }
+  }
+
   const now = new Date()
   let from: Date
   let to: Date
 
   if (rawFrom) {
     const trimmed = rawFrom.trim()
-    from = DATE_ONLY_REGEX.test(trimmed)
-      ? new Date(`${trimmed}T00:00:00.000Z`)
-      : new Date(trimmed)
+    if (DATE_ONLY_REGEX.test(trimmed)) {
+      const [y, m, d] = trimmed.split('-').map(Number)
+      from = zonedWallTimeToUtc(y, m, d, 0, 0, 0, 0, tz)
+    } else {
+      from = new Date(trimmed)
+    }
     if (Number.isNaN(from.getTime())) {
       return { ok: false, error: 'Invalid "from" date (expected ISO 8601 date or timestamp)' }
     }
@@ -42,9 +98,12 @@ export function parseUtcDateRange(
 
   if (rawTo) {
     const trimmed = rawTo.trim()
-    to = DATE_ONLY_REGEX.test(trimmed)
-      ? new Date(`${trimmed}T23:59:59.999Z`)
-      : new Date(trimmed)
+    if (DATE_ONLY_REGEX.test(trimmed)) {
+      const [y, m, d] = trimmed.split('-').map(Number)
+      to = zonedWallTimeToUtc(y, m, d, 23, 59, 59, 999, tz)
+    } else {
+      to = new Date(trimmed)
+    }
     if (Number.isNaN(to.getTime())) {
       return { ok: false, error: 'Invalid "to" date (expected ISO 8601 date or timestamp)' }
     }
@@ -64,7 +123,9 @@ export function parseUtcDateRange(
 }
 
 function buildWhereClause(filter: ReportFilter): { sql: string; params: unknown[] } {
-  const conditions: string[] = ['t.started_at >= $1', 't.started_at <= $2']
+  const conditions: string[] = [
+    `((t.started_at >= $1 AND t.started_at <= $2) OR (t.status IN ('running', 'paused') AND t.ended_at IS NULL AND t.started_at <= $2))`
+  ]
   const params: unknown[] = [filter.from.toISOString(), filter.to.toISOString()]
 
   if (filter.projectId) {
@@ -109,9 +170,9 @@ export async function getReportSummary(filter: ReportFilter) {
       COUNT(*) FILTER (WHERE t.status = 'stopped' AND t.ended_at IS NOT NULL)::int AS entry_count,
       COALESCE(SUM(t.duration_ms) FILTER (WHERE t.status = 'stopped' AND t.ended_at IS NOT NULL), 0)::bigint AS total_duration_ms,
       COUNT(*) FILTER (WHERE t.status = 'stopped' AND t.ended_at IS NOT NULL AND t.flag_reason IN ('unknown_project', 'not_assigned'))::int AS flagged_entries_count,
-      COALESCE(SUM(b.key_count) FILTER (WHERE t.status = 'stopped' AND t.ended_at IS NOT NULL), 0)::bigint AS key_count,
-      COALESCE(SUM(b.click_count) FILTER (WHERE t.status = 'stopped' AND t.ended_at IS NOT NULL), 0)::bigint AS click_count,
-      COALESCE(SUM(b.mouse_active_seconds) FILTER (WHERE t.status = 'stopped' AND t.ended_at IS NOT NULL), 0)::bigint AS mouse_active_seconds
+      COALESCE(SUM(b.key_count), 0)::bigint AS key_count,
+      COALESCE(SUM(b.click_count), 0)::bigint AS click_count,
+      COALESCE(SUM(b.mouse_active_seconds), 0)::bigint AS mouse_active_seconds
     FROM time_entries t
     LEFT JOIN bucket_sums b ON b.entry_id = t.id
     ${whereSql}
@@ -196,9 +257,9 @@ export async function getReportByUser(filter: ReportFilter) {
         COALESCE(SUM(t.duration_ms) FILTER (WHERE t.status = 'stopped' AND t.ended_at IS NOT NULL), 0)::bigint AS total_duration_ms,
         COUNT(*) FILTER (WHERE t.status = 'stopped' AND t.ended_at IS NOT NULL AND t.flag_reason IN ('unknown_project', 'not_assigned'))::int AS flagged_entries_count,
         COUNT(*) FILTER (WHERE t.status IN ('running', 'paused'))::int AS open_entries_count,
-        COALESCE(SUM(b.key_count) FILTER (WHERE t.status = 'stopped' AND t.ended_at IS NOT NULL), 0)::bigint AS key_count,
-        COALESCE(SUM(b.click_count) FILTER (WHERE t.status = 'stopped' AND t.ended_at IS NOT NULL), 0)::bigint AS click_count,
-        COALESCE(SUM(b.mouse_active_seconds) FILTER (WHERE t.status = 'stopped' AND t.ended_at IS NOT NULL), 0)::bigint AS mouse_active_seconds
+        COALESCE(SUM(b.key_count), 0)::bigint AS key_count,
+        COALESCE(SUM(b.click_count), 0)::bigint AS click_count,
+        COALESCE(SUM(b.mouse_active_seconds), 0)::bigint AS mouse_active_seconds
       FROM time_entries t
       LEFT JOIN users u ON u.id = t.user_id
       LEFT JOIN bucket_sums b ON b.entry_id = t.id
@@ -265,9 +326,9 @@ export async function getReportByProject(filter: ReportFilter) {
         COALESCE(SUM(t.duration_ms) FILTER (WHERE t.status = 'stopped' AND t.ended_at IS NOT NULL), 0)::bigint AS total_duration_ms,
         COUNT(*) FILTER (WHERE t.status = 'stopped' AND t.ended_at IS NOT NULL AND t.flag_reason IN ('unknown_project', 'not_assigned'))::int AS flagged_entries_count,
         COUNT(*) FILTER (WHERE t.status IN ('running', 'paused'))::int AS open_entries_count,
-        COALESCE(SUM(b.key_count) FILTER (WHERE t.status = 'stopped' AND t.ended_at IS NOT NULL), 0)::bigint AS key_count,
-        COALESCE(SUM(b.click_count) FILTER (WHERE t.status = 'stopped' AND t.ended_at IS NOT NULL), 0)::bigint AS click_count,
-        COALESCE(SUM(b.mouse_active_seconds) FILTER (WHERE t.status = 'stopped' AND t.ended_at IS NOT NULL), 0)::bigint AS mouse_active_seconds
+        COALESCE(SUM(b.key_count), 0)::bigint AS key_count,
+        COALESCE(SUM(b.click_count), 0)::bigint AS click_count,
+        COALESCE(SUM(b.mouse_active_seconds), 0)::bigint AS mouse_active_seconds
       FROM time_entries t
       LEFT JOIN projects p ON p.id = t.project_id
       LEFT JOIN bucket_sums b ON b.entry_id = t.id
@@ -332,9 +393,9 @@ export async function getReportByDay(filter: ReportFilter) {
         COALESCE(SUM(t.duration_ms) FILTER (WHERE t.status = 'stopped' AND t.ended_at IS NOT NULL), 0)::bigint AS total_duration_ms,
         COUNT(*) FILTER (WHERE t.status = 'stopped' AND t.ended_at IS NOT NULL AND t.flag_reason IN ('unknown_project', 'not_assigned'))::int AS flagged_entries_count,
         COUNT(*) FILTER (WHERE t.status IN ('running', 'paused'))::int AS open_entries_count,
-        COALESCE(SUM(b.key_count) FILTER (WHERE t.status = 'stopped' AND t.ended_at IS NOT NULL), 0)::bigint AS key_count,
-        COALESCE(SUM(b.click_count) FILTER (WHERE t.status = 'stopped' AND t.ended_at IS NOT NULL), 0)::bigint AS click_count,
-        COALESCE(SUM(b.mouse_active_seconds) FILTER (WHERE t.status = 'stopped' AND t.ended_at IS NOT NULL), 0)::bigint AS mouse_active_seconds
+        COALESCE(SUM(b.key_count), 0)::bigint AS key_count,
+        COALESCE(SUM(b.click_count), 0)::bigint AS click_count,
+        COALESCE(SUM(b.mouse_active_seconds), 0)::bigint AS mouse_active_seconds
       FROM time_entries t
       LEFT JOIN bucket_sums b ON b.entry_id = t.id
       ${whereSql}
