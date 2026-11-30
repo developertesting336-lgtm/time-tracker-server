@@ -4,6 +4,8 @@
 
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import dotenv from 'dotenv'
+import fs from 'fs'
+import path from 'path'
 import pg from 'pg'
 import crypto from 'crypto'
 import { spawnSync } from 'child_process'
@@ -56,25 +58,56 @@ function stripQuotesAndTrim(val: string): string {
 }
 
 function assertSafeTestDb(): string {
+  if ((process.env.NODE_ENV || '').trim().toLowerCase() === 'production') {
+    throw new Error('Aborting: refusing to run Postgres tests when NODE_ENV is production')
+  }
+
   const rawUrl = process.env.TEST_DATABASE_URL
   if (!rawUrl) {
     throw new Error('Aborting: TEST_DATABASE_URL is not set in .env.test')
   }
   const testUrl = stripQuotesAndTrim(rawUrl)
 
+  const envPath = path.resolve(process.cwd(), '.env')
+  if (fs.existsSync(envPath)) {
+    const envParsed = dotenv.parse(fs.readFileSync(envPath, 'utf8'))
+    const prodUrl = envParsed.DATABASE_URL ? stripQuotesAndTrim(envParsed.DATABASE_URL) : ''
+    if (prodUrl && prodUrl === testUrl) {
+      throw new Error('Aborting: TEST_DATABASE_URL must not match DATABASE_URL in .env')
+    }
+  }
+
   const allowWipe = stripQuotesAndTrim(process.env.ALLOW_TEST_DB_WIPE || '')
   if (allowWipe !== 'yes') {
     throw new Error('Aborting: ALLOW_TEST_DB_WIPE must equal "yes"')
   }
-  const rawAllowlist = process.env.TEST_DB_HOST_ALLOWLIST
-  if (!rawAllowlist) {
-    throw new Error('Aborting: TEST_DB_HOST_ALLOWLIST is not set')
-  }
-  const allowlistHost = stripQuotesAndTrim(rawAllowlist)
 
-  const parsedHost = new URL(testUrl).hostname
-  if (parsedHost !== allowlistHost) {
-    throw new Error('Aborting: host mismatch')
+  const rawAllowlist =
+    process.env.TEST_DATABASE_ALLOWED_HOST || process.env.TEST_DB_HOST_ALLOWLIST
+  if (!rawAllowlist) {
+    throw new Error('Aborting: TEST_DATABASE_ALLOWED_HOST is not set in .env.test')
+  }
+  const allowedHosts = stripQuotesAndTrim(rawAllowlist)
+    .split(',')
+    .map((h) => h.trim())
+    .filter(Boolean)
+
+  let parsed: URL
+  try {
+    parsed = new URL(testUrl)
+  } catch {
+    throw new Error('Aborting: TEST_DATABASE_URL is not a valid URL')
+  }
+
+  const parsedHost = parsed.hostname
+  const parsedDbName = parsed.pathname.replace(/^\/+/, '')
+
+  if (!allowedHosts.includes(parsedHost)) {
+    throw new Error('Aborting: test database host does not match TEST_DATABASE_ALLOWED_HOST')
+  }
+
+  if (!parsedDbName.toLowerCase().includes('test')) {
+    throw new Error('Aborting: test database name must contain "test"')
   }
 
   return testUrl
