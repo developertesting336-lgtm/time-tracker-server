@@ -165,6 +165,10 @@ export const ListScreenshotsQuerySchema = z.object({
   offset: z.coerce.number().int().min(0).optional().default(0)
 })
 
+export const CreateScreenshotRequestSchema = z.object({
+  user_id: z.string().uuid('user_id must be a valid UUID')
+})
+
 export interface UserRecord {
   id: string
   email: string

@@ -258,16 +258,86 @@ export async function listScreenshots(filter: {
 }
 
 export async function logScreenshotAccess(
-  screenshotId: string,
+  screenshotId: string | null,
   viewerUserId: string,
-  action: 'url' | 'delete'
+  action: 'url' | 'delete' | 'download' | 'download_all' | 'request',
+  requestId: string | null = null
 ): Promise<void> {
   const pool = getPool()!
   await pool.query(
-    `INSERT INTO screenshot_access_log (screenshot_id, viewer_user_id, action)
-     VALUES ($1, $2, $3)`,
-    [screenshotId, viewerUserId, action]
+    `INSERT INTO screenshot_access_log (screenshot_id, viewer_user_id, action, request_id)
+     VALUES ($1, $2, $3, $4)`,
+    [screenshotId, viewerUserId, action, requestId]
   )
+}
+
+export interface ScreenshotRequestRecord {
+  id: string
+  user_id: string
+  requested_by: string | null
+  status: 'pending' | 'completed' | 'expired' | 'failed'
+  failure_reason: string | null
+  created_at: Date
+  expires_at: Date
+  completed_at: Date | null
+  screenshot_id: string | null
+}
+
+const REQUEST_SELECT_COLS =
+  'id, user_id, requested_by, status, failure_reason, created_at, expires_at, completed_at, screenshot_id'
+
+export async function createOrReuseScreenshotRequest(params: {
+  userId: string
+  requestedBy: string
+}): Promise<{ request: ScreenshotRequestRecord; created: boolean }> {
+  const pool = getPool()!
+  const existing = await pool.query<ScreenshotRequestRecord>(
+    `SELECT ${REQUEST_SELECT_COLS}
+     FROM screenshot_requests
+     WHERE user_id = $1 AND status = 'pending' AND expires_at > NOW()
+     ORDER BY created_at DESC
+     LIMIT 1`,
+    [params.userId]
+  )
+  if (existing.rows[0]) {
+    return { request: existing.rows[0], created: false }
+  }
+
+  const inserted = await pool.query<ScreenshotRequestRecord>(
+    `INSERT INTO screenshot_requests (user_id, requested_by, status)
+     VALUES ($1, $2, 'pending')
+     RETURNING ${REQUEST_SELECT_COLS}`,
+    [params.userId, params.requestedBy]
+  )
+  return { request: inserted.rows[0], created: true }
+}
+
+export async function getPendingScreenshotRequestsForUser(
+  userId: string
+): Promise<ScreenshotRequestRecord[]> {
+  const pool = getPool()!
+  const res = await pool.query<ScreenshotRequestRecord>(
+    `SELECT ${REQUEST_SELECT_COLS}
+     FROM screenshot_requests
+     WHERE user_id = $1 AND status = 'pending' AND expires_at > NOW()
+     ORDER BY created_at ASC`,
+    [userId]
+  )
+  return res.rows
+}
+
+export async function getScreenshotRequestById(
+  id: string
+): Promise<ScreenshotRequestRecord | null> {
+  const pool = getPool()!
+  const res = await pool.query<ScreenshotRequestRecord>(
+    `SELECT ${REQUEST_SELECT_COLS}
+     FROM screenshot_requests
+     WHERE id = $1
+     LIMIT 1`,
+    [id]
+  )
+  return res.rows[0] ?? null
 }
 
 export async function deleteScreenshotRow(id: string): Promise<void> {
