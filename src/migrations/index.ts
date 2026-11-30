@@ -276,6 +276,48 @@ export const MIGRATIONS: Migration[] = [
         END IF;
       END $$;
     `
+  },
+  {
+    version: 7,
+    name: 'screenshot_requests_and_cap',
+    sql: `
+      CREATE TABLE IF NOT EXISTS screenshot_requests (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        requested_by UUID REFERENCES users(id) ON DELETE SET NULL,
+        status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'completed', 'expired', 'failed')),
+        failure_reason TEXT,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        expires_at TIMESTAMPTZ NOT NULL DEFAULT (NOW() + INTERVAL '2 minutes'),
+        completed_at TIMESTAMPTZ,
+        screenshot_id UUID REFERENCES screenshots(id) ON DELETE SET NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_screenshot_requests_user_status
+        ON screenshot_requests(user_id, status, expires_at);
+      CREATE INDEX IF NOT EXISTS idx_screenshot_requests_status_expires
+        ON screenshot_requests(status, expires_at);
+
+      ALTER TABLE screenshot_requests ENABLE ROW LEVEL SECURITY;
+
+      DO $$
+      BEGIN
+        IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon') THEN
+          REVOKE ALL ON screenshot_requests FROM anon;
+        END IF;
+        IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticated') THEN
+          REVOKE ALL ON screenshot_requests FROM authenticated;
+        END IF;
+      END $$;
+
+      ALTER TABLE screenshot_access_log
+        DROP CONSTRAINT IF EXISTS screenshot_access_log_action_check;
+      ALTER TABLE screenshot_access_log
+        ADD CONSTRAINT screenshot_access_log_action_check
+        CHECK (action IN ('url', 'delete', 'download', 'download_all', 'request'));
+      ALTER TABLE screenshot_access_log
+        ADD COLUMN IF NOT EXISTS request_id UUID REFERENCES screenshot_requests(id) ON DELETE SET NULL;
+    `
   }
 ]
 

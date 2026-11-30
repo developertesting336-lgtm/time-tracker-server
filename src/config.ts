@@ -87,3 +87,7 @@ export function getScreenshotSignedUrlTtlSeconds(): number {
 export function getScreenshotConsentVersion(): number {
   return parsePositiveIntEnv('SCREENSHOT_CONSENT_VERSION', 1)
 }
+
+export function getScreenshotMaxPerUser(): number {
+  return parsePositiveIntEnv('SCREENSHOT_MAX_PER_USER', 10)
+}
