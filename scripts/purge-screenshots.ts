@@ -3,14 +3,20 @@
 
 import dotenv from 'dotenv'
 import { getPool, initDb } from '../src/db.js'
-import { purgeExpiredScreenshots } from '../src/services/screenshotsService.js'
+import {
+  expireStaleScreenshotRequests,
+  purgeExpiredScreenshots
+} from '../src/services/screenshotsService.js'
 
 dotenv.config()
 
 async function main(): Promise<void> {
   await initDb()
   const result = await purgeExpiredScreenshots()
-  console.log(`[purge-screenshots] Deleted ${result.deletedCount} expired screenshots.`)
+  const expiredRequests = await expireStaleScreenshotRequests()
+  console.log(
+    `[purge-screenshots] Deleted ${result.deletedCount} expired screenshots and marked ${expiredRequests} stale requests expired.`
+  )
   const pool = getPool()
   if (pool) {
     await pool.end()

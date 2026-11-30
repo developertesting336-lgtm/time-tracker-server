@@ -397,11 +397,29 @@ export interface ScreenshotRequestRecord {
 const REQUEST_SELECT_COLS =
   'id, user_id, requested_by, status, failure_reason, created_at, expires_at, completed_at, screenshot_id'
 
+export async function expireStaleScreenshotRequests(userId?: string): Promise<number> {
+  const pool = getPool()!
+  const res = userId
+    ? await pool.query(
+        `UPDATE screenshot_requests
+         SET status = 'expired'
+         WHERE user_id = $1 AND status = 'pending' AND expires_at <= NOW()`,
+        [userId]
+      )
+    : await pool.query(
+        `UPDATE screenshot_requests
+         SET status = 'expired'
+         WHERE status = 'pending' AND expires_at <= NOW()`
+      )
+  return res.rowCount ?? 0
+}
+
 export async function createOrReuseScreenshotRequest(params: {
   userId: string
   requestedBy: string
 }): Promise<{ request: ScreenshotRequestRecord; created: boolean }> {
   const pool = getPool()!
+  await expireStaleScreenshotRequests(params.userId)
   const existing = await pool.query<ScreenshotRequestRecord>(
     `SELECT ${REQUEST_SELECT_COLS}
      FROM screenshot_requests
@@ -427,6 +445,7 @@ export async function getPendingScreenshotRequestsForUser(
   userId: string
 ): Promise<ScreenshotRequestRecord[]> {
   const pool = getPool()!
+  await expireStaleScreenshotRequests(userId)
   const res = await pool.query<ScreenshotRequestRecord>(
     `SELECT ${REQUEST_SELECT_COLS}
      FROM screenshot_requests
@@ -441,6 +460,12 @@ export async function getScreenshotRequestById(
   id: string
 ): Promise<ScreenshotRequestRecord | null> {
   const pool = getPool()!
+  await pool.query(
+    `UPDATE screenshot_requests
+     SET status = 'expired'
+     WHERE id = $1 AND status = 'pending' AND expires_at <= NOW()`,
+    [id]
+  )
   const res = await pool.query<ScreenshotRequestRecord>(
     `SELECT ${REQUEST_SELECT_COLS}
      FROM screenshot_requests
