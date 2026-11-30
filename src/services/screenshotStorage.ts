@@ -10,7 +10,11 @@ import {
 export interface ScreenshotStorage {
   upload(storagePath: string, data: Buffer, contentType: string): Promise<void>
   delete(storagePath: string): Promise<void>
-  createSignedUrl(storagePath: string, expiresInSeconds: number): Promise<string>
+  createSignedUrl(
+    storagePath: string,
+    expiresInSeconds: number,
+    downloadFilename?: string
+  ): Promise<string>
 }
 
 export function buildScreenshotStoragePath(
@@ -82,7 +86,11 @@ export class SupabaseScreenshotStorage implements ScreenshotStorage {
     }
   }
 
-  async createSignedUrl(storagePath: string, expiresInSeconds: number): Promise<string> {
+  async createSignedUrl(
+    storagePath: string,
+    expiresInSeconds: number,
+    downloadFilename?: string
+  ): Promise<string> {
     const { url, key, bucket } = this.getConfig()
     const res = await fetch(
       `${url}/storage/v1/object/sign/${encodeURIComponent(bucket)}/${storagePath}`,
@@ -105,7 +113,12 @@ export class SupabaseScreenshotStorage implements ScreenshotStorage {
     if (!signed) {
       throw new Error('Storage sign response missing signedURL')
     }
-    return signed.startsWith('http') ? signed : `${url}/storage/v1${signed.startsWith('/') ? '' : '/'}${signed}`
+    const fullUrl = signed.startsWith('http')
+      ? signed
+      : `${url}/storage/v1${signed.startsWith('/') ? '' : '/'}${signed}`
+    if (!downloadFilename) return fullUrl
+    const sep = fullUrl.includes('?') ? '&' : '?'
+    return `${fullUrl}${sep}download=${encodeURIComponent(downloadFilename)}`
   }
 }
 
@@ -121,12 +134,17 @@ export class InMemoryScreenshotStorage implements ScreenshotStorage {
     this.objects.delete(storagePath)
   }
 
-  async createSignedUrl(storagePath: string, expiresInSeconds: number): Promise<string> {
+  async createSignedUrl(
+    storagePath: string,
+    expiresInSeconds: number,
+    downloadFilename?: string
+  ): Promise<string> {
     if (!this.objects.has(storagePath)) {
       throw new Error(`Object not found in fake storage: ${storagePath}`)
     }
     this.signedCounter += 1
-    return `https://fake-storage.local/sign/${storagePath}?ttl=${expiresInSeconds}&n=${this.signedCounter}`
+    const base = `https://fake-storage.local/sign/${storagePath}?ttl=${expiresInSeconds}&n=${this.signedCounter}`
+    return downloadFilename ? `${base}&download=${encodeURIComponent(downloadFilename)}` : base
   }
 }
 

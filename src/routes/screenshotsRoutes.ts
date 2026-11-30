@@ -13,6 +13,7 @@ import {
 } from '../types.js'
 import { parseUtcDateRange } from '../services/reportsService.js'
 import {
+  buildScreenshotDownloadFilename,
   bulkDeleteScreenshots,
   canViewScreenshot,
   createOrReuseScreenshotRequest,
@@ -23,6 +24,7 @@ import {
   getTimeEntryForScreenshot,
   getUserScreenshotSettings,
   insertScreenshotWithCapAndUpload,
+  listAllScreenshotsForUser,
   listScreenshots,
   logScreenshotAccess,
   recordUserScreenshotConsent,
@@ -542,6 +544,136 @@ screenshotsRouter.get(
         err instanceof Error ? err.message : String(err)
       )
       res.status(500).json({ error: 'Failed to list screenshots' })
+    }
+  }
+)
+
+screenshotsRouter.get(
+  '/screenshots/download-all',
+  requireAuth,
+  async (req: AuthenticatedRequest, res: Response): Promise<void> => {
+    if (isUsingMemoryFallback()) {
+      res.status(503).json({ error: 'Screenshots require PostgreSQL' })
+      return
+    }
+    if (!req.user) {
+      res.status(401).json({ error: 'User authentication required' })
+      return
+    }
+
+    const userIdResult = UuidSchema.safeParse(req.query.user_id)
+    if (!userIdResult.success) {
+      res.status(400).json({ error: 'Valid user_id query parameter is required' })
+      return
+    }
+    const targetUserId = userIdResult.data
+
+    try {
+      const allowed = await canViewScreenshot(req.user.id, req.user.role, targetUserId)
+      if (!allowed) {
+        res.status(403).json({ error: 'Forbidden' })
+        return
+      }
+
+      const targetUser = await getUserById(targetUserId)
+      if (!targetUser) {
+        res.status(404).json({ error: 'User not found' })
+        return
+      }
+
+      const rows = await listAllScreenshotsForUser(targetUserId)
+      const ttl = getScreenshotSignedUrlTtlSeconds()
+      const storage = getScreenshotStorage()
+      const seenNames = new Map<string, number>()
+
+      const items = await Promise.all(
+        rows.map(async (shot) => {
+          const capturedAt = new Date(shot.captured_at)
+          const baseName = buildScreenshotDownloadFilename(
+            targetUser.email || targetUser.name,
+            capturedAt
+          )
+          const seenCount = (seenNames.get(baseName) ?? 0) + 1
+          seenNames.set(baseName, seenCount)
+          const filename =
+            seenCount > 1
+              ? buildScreenshotDownloadFilename(
+                  targetUser.email || targetUser.name,
+                  capturedAt,
+                  String(seenCount)
+                )
+              : baseName
+
+          const signedUrl = await storage.createSignedUrl(shot.storage_path, ttl, filename)
+          return {
+            id: shot.id,
+            captured_at: shot.captured_at,
+            filename,
+            signed_url: signedUrl
+          }
+        })
+      )
+
+      await logScreenshotAccess(null, req.user.id, 'download_all')
+      res.json({ user_id: targetUserId, expires_in_seconds: ttl, items })
+    } catch (err) {
+      console.error(
+        '[screenshotsRoutes] GET /screenshots/download-all error:',
+        err instanceof Error ? err.message : String(err)
+      )
+      res.status(500).json({ error: 'Failed to prepare screenshot downloads' })
+    }
+  }
+)
+
+screenshotsRouter.get(
+  '/screenshots/:id/download',
+  requireAuth,
+  async (req: AuthenticatedRequest, res: Response): Promise<void> => {
+    if (isUsingMemoryFallback()) {
+      res.status(503).json({ error: 'Screenshots require PostgreSQL' })
+      return
+    }
+    if (!req.user) {
+      res.status(401).json({ error: 'User authentication required' })
+      return
+    }
+
+    const idResult = UuidSchema.safeParse(req.params.id)
+    if (!idResult.success) {
+      res.status(400).json({ error: 'Invalid screenshot ID' })
+      return
+    }
+
+    try {
+      const screenshot = await getScreenshotById(idResult.data)
+      if (!screenshot) {
+        res.status(404).json({ error: 'Screenshot not found' })
+        return
+      }
+
+      const allowed = await canViewScreenshot(req.user.id, req.user.role, screenshot.user_id)
+      if (!allowed) {
+        res.status(403).json({ error: 'Forbidden' })
+        return
+      }
+
+      const owner = await getUserById(screenshot.user_id)
+      const filename = buildScreenshotDownloadFilename(
+        owner?.email || owner?.name,
+        new Date(screenshot.captured_at)
+      )
+      const ttl = getScreenshotSignedUrlTtlSeconds()
+      const url = await getScreenshotStorage().createSignedUrl(screenshot.storage_path, ttl, filename)
+      await logScreenshotAccess(screenshot.id, req.user.id, 'download')
+
+      res.json({ url, filename, expires_in_seconds: ttl })
+    } catch (err) {
+      console.error(
+        '[screenshotsRoutes] GET /screenshots/:id/download error:',
+        err instanceof Error ? err.message : String(err)
+      )
+      res.status(500).json({ error: 'Failed to generate download URL' })
     }
   }
 )

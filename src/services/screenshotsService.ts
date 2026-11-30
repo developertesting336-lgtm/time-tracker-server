@@ -451,6 +451,36 @@ export async function getScreenshotRequestById(
   return res.rows[0] ?? null
 }
 
+export function buildScreenshotDownloadFilename(
+  userEmailOrName: string | null | undefined,
+  capturedAt: Date,
+  dedupeSuffix?: string
+): string {
+  const rawBase = userEmailOrName?.includes('@')
+    ? userEmailOrName.split('@')[0]
+    : userEmailOrName || 'user'
+  const safeUser = rawBase.replace(/[^a-zA-Z0-9_-]/g, '_').replace(/_+/g, '_').slice(0, 40) || 'user'
+  const yyyy = capturedAt.getUTCFullYear()
+  const mm = String(capturedAt.getUTCMonth() + 1).padStart(2, '0')
+  const dd = String(capturedAt.getUTCDate()).padStart(2, '0')
+  const hh = String(capturedAt.getUTCHours()).padStart(2, '0')
+  const min = String(capturedAt.getUTCMinutes()).padStart(2, '0')
+  const suffix = dedupeSuffix ? `_${dedupeSuffix}` : ''
+  return `${safeUser}_${yyyy}-${mm}-${dd}_${hh}-${min}${suffix}.jpg`
+}
+
+export async function listAllScreenshotsForUser(userId: string): Promise<ScreenshotRecord[]> {
+  const pool = getPool()!
+  const res = await pool.query<ScreenshotRecord>(
+    `SELECT id, entry_id, user_id, captured_at, storage_path, size_bytes, width, height, created_at
+     FROM screenshots
+     WHERE user_id = $1
+     ORDER BY captured_at DESC, created_at DESC`,
+    [userId]
+  )
+  return res.rows
+}
+
 export async function deleteScreenshotRow(id: string): Promise<void> {
   const pool = getPool()!
   await pool.query(`DELETE FROM screenshots WHERE id = $1`, [id])
