@@ -44,6 +44,7 @@ function parseReportFilter(
   return {
     from: range.from,
     to: range.to,
+    tz: parsed.data.tz ?? 'UTC',
     projectId: parsed.data.project_id,
     userId: parsed.data.user_id,
     viewerId: req.user.id,

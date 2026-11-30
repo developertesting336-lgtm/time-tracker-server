@@ -10,6 +10,7 @@ const DATE_ONLY_REGEX = /^\d{4}-\d{2}-\d{2}$/
 export interface ReportFilter {
   from: Date
   to: Date
+  tz?: string
   projectId?: string
   userId?: string
   viewerId: string
@@ -374,8 +375,16 @@ export async function getReportByProject(filter: ReportFilter) {
 export async function getReportByDay(filter: ReportFilter) {
   const pool = getPool()!
   const { sql: whereSql, params } = buildWhereClause(filter)
-  const limitParam = `$${params.length + 1}`
-  const offsetParam = `$${params.length + 2}`
+
+  const tz = filter.tz ?? 'UTC'
+  if (!isValidTimeZone(tz)) {
+    throw new Error('Invalid "tz" timezone (expected IANA timezone name)')
+  }
+
+  const queryParams = [...params, tz]
+  const tzParamIndex = queryParams.length
+  const limitParam = `$${queryParams.length + 1}`
+  const offsetParam = `$${queryParams.length + 2}`
 
   const baseCte = `
     WITH bucket_sums AS (
@@ -388,7 +397,7 @@ export async function getReportByDay(filter: ReportFilter) {
     ),
     grouped AS (
       SELECT
-        TO_CHAR(t.started_at AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS day_utc,
+        TO_CHAR(t.started_at AT TIME ZONE $${tzParamIndex}, 'YYYY-MM-DD') AS day_local,
         COUNT(*) FILTER (WHERE t.status = 'stopped' AND t.ended_at IS NOT NULL)::int AS entry_count,
         COALESCE(SUM(t.duration_ms) FILTER (WHERE t.status = 'stopped' AND t.ended_at IS NOT NULL), 0)::bigint AS total_duration_ms,
         COUNT(*) FILTER (WHERE t.status = 'stopped' AND t.ended_at IS NOT NULL AND t.flag_reason IN ('unknown_project', 'not_assigned'))::int AS flagged_entries_count,
@@ -399,18 +408,18 @@ export async function getReportByDay(filter: ReportFilter) {
       FROM time_entries t
       LEFT JOIN bucket_sums b ON b.entry_id = t.id
       ${whereSql}
-      GROUP BY TO_CHAR(t.started_at AT TIME ZONE 'UTC', 'YYYY-MM-DD')
+      GROUP BY TO_CHAR(t.started_at AT TIME ZONE $${tzParamIndex}, 'YYYY-MM-DD')
     )
   `
 
   const [countRes, rowsRes] = await Promise.all([
-    pool.query(`${baseCte} SELECT COUNT(*)::int AS total FROM grouped`, params),
+    pool.query(`${baseCte} SELECT COUNT(*)::int AS total FROM grouped`, queryParams),
     pool.query(
       `${baseCte}
        SELECT * FROM grouped
-       ORDER BY day_utc ASC
+       ORDER BY day_local ASC
        LIMIT ${limitParam} OFFSET ${offsetParam}`,
-      [...params, filter.limit, filter.offset]
+      [...queryParams, filter.limit, filter.offset]
     )
   ])
 
@@ -421,7 +430,7 @@ export async function getReportByDay(filter: ReportFilter) {
     limit: filter.limit,
     offset: filter.offset,
     items: rowsRes.rows.map((r) => ({
-      date: r.day_utc,
+      date: r.day_local,
       entry_count: Number(r.entry_count ?? 0),
       total_duration_ms: Number(r.total_duration_ms ?? 0),
       flagged_entries_count: Number(r.flagged_entries_count ?? 0),
