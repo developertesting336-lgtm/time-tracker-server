@@ -44,3 +44,41 @@ export function getRefreshTokenTtlDays(): number {
   const parsed = raw ? parseInt(raw, 10) : 30
   return Number.isFinite(parsed) && parsed > 0 ? parsed : 30
 }
+
+function parsePositiveIntEnv(key: string, defaultVal: number): number {
+  const raw = process.env[key]
+  const parsed = raw ? parseInt(raw, 10) : defaultVal
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : defaultVal
+}
+
+export function getScreenshotMaxBytes(): number {
+  return parsePositiveIntEnv('SCREENSHOT_MAX_BYTES', 512_000)
+}
+
+export function getScreenshotSignedUrlTtlSeconds(): number {
+  return parsePositiveIntEnv('SCREENSHOT_SIGNED_URL_TTL_SECONDS', 120)
+}
+
+export function getScreenshotConsentVersion(): number {
+  return parsePositiveIntEnv('SCREENSHOT_CONSENT_VERSION', 1)
+}
+
+export function getScreenshotRetentionDays(): number {
+  return parsePositiveIntEnv('SCREENSHOT_RETENTION_DAYS', 30)
+}
+
+export function getScreenshotBucket(): string {
+  return (process.env.SCREENSHOT_BUCKET || '').trim()
+}
+
+export function getScreenshotMaxPerUser(): number {
+  return parsePositiveIntEnv('SCREENSHOT_MAX_PER_USER', 10)
+}
+
+export function getSupabaseUrl(): string {
+  return process.env.SUPABASE_URL || ''
+}
+
+export function getSupabaseServiceRoleKey(): string {
+  return process.env.SUPABASE_SERVICE_ROLE_KEY || ''
+}

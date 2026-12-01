@@ -122,6 +122,24 @@ export const ResetPasswordSchema = z.object({
 
 export const UuidSchema = z.string().uuid('Invalid UUID')
 
+export const CreateScreenshotRequestSchema = z.object({
+  user_id: z.string().uuid('user_id must be a valid UUID')
+})
+
+export const ListScreenshotsQuerySchema = z.object({
+  entry_id: z.string().uuid('entry_id must be a valid UUID').optional(),
+  user_id: z.string().uuid('user_id must be a valid UUID').optional(),
+  from: z.string().optional(),
+  to: z.string().optional(),
+  limit: z.coerce.number().int().min(1).max(200).optional().default(50),
+  offset: z.coerce.number().int().min(0).optional().default(0)
+})
+
+export const UpdateScreenshotSettingsSchema = z.object({
+  enabled: z.boolean(),
+  interval_minutes: z.number().int().min(5).max(60).optional()
+})
+
 export const CreateProjectSchema = z.object({
   name: z.string().trim().min(1, 'Project name is required').max(100, 'Project name must be at most 100 characters')
 })
