@@ -140,6 +140,16 @@ export const UpdateScreenshotSettingsSchema = z.object({
   interval_minutes: z.number().int().min(5).max(60).optional()
 })
 
+export const ReportsQuerySchema = z.object({
+  from: z.string().optional(),
+  to: z.string().optional(),
+  tz: z.string().trim().min(1).max(64).optional().default('UTC'),
+  project_id: z.string().min(1).max(64).optional(),
+  user_id: z.string().uuid('user_id must be a valid UUID').optional(),
+  limit: z.coerce.number().int().min(1).max(200).optional().default(50),
+  offset: z.coerce.number().int().min(0).optional().default(0)
+})
+
 export const CreateProjectSchema = z.object({
   name: z.string().trim().min(1, 'Project name is required').max(100, 'Project name must be at most 100 characters')
 })
