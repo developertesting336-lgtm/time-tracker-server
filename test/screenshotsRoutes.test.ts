@@ -1,0 +1,353 @@
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
+import request from 'supertest'
+
+process.env.JWT_SECRET = 'test-secret-key-with-at-least-32-characters-long'
+
+const ADMIN_ID = '11111111-1111-4111-8111-111111111111'
+const EMP_ID = '22222222-2222-4222-8222-222222222222'
+const ENTRY_ID = '33333333-3333-4333-8333-333333333333'
+const MISSING_ENTRY_ID = '44444444-4444-4444-8444-444444444444'
+const REQ_ID = '55555555-5555-4555-8555-555555555555'
+const SHOT_ID = '77777777-7777-4777-8777-777777777777'
+const LIMIT_SHOT_ID = '99999999-9999-4999-8999-999999999999'
+const MISSING_SHOT_ID = '88888888-8888-4888-8888-888888888888'
+
+const storedShots = new Map<string, any>()
+
+vi.mock('../src/db.js', () => ({
+  isUsingMemoryFallback: vi.fn(() => false),
+  getUserById: vi.fn(async (id: string) => {
+    if (id === ADMIN_ID) {
+      return {
+        id: ADMIN_ID,
+        email: 'admin@example.com',
+        name: 'Admin',
+        role: 'admin',
+        is_active: true,
+        must_change_password: false
+      }
+    }
+    if (id === EMP_ID) {
+      return {
+        id: EMP_ID,
+        email: 'emp@example.com',
+        name: 'Employee',
+        role: 'employee',
+        is_active: true,
+        must_change_password: false
+      }
+    }
+    return null
+  }),
+  getDeviceById: vi.fn(async (id: string) => ({
+    id,
+    user_id: id === 'dev-admin' ? ADMIN_ID : EMP_ID,
+    revoked_at: null
+  })),
+  touchDevice: vi.fn(async () => {})
+}))
+
+vi.mock('../src/services/screenshotStorage.js', () => ({
+  buildScreenshotStoragePath: vi.fn((userId: string, _date: Date, shotId: string) => `${userId}/${shotId}.jpg`),
+  getScreenshotStorage: vi.fn(() => ({
+    createSignedUrl: vi.fn(async (path: string) => `https://storage.test/${path}?sig=ok`)
+  }))
+}))
+
+vi.mock('../src/services/screenshotsService.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/services/screenshotsService.js')>()
+  return {
+    ...actual,
+    getUserScreenshotSettings: vi.fn(async (userId: string) => ({
+      enabled: true,
+      interval_minutes: 10,
+      consent_version_required: 1,
+      consent_accepted: true,
+      stored_count: Array.from(storedShots.values()).filter((s) => s.user_id === userId).length,
+      max_per_user: 10
+    })),
+    getScreenshotById: vi.fn(async (id: string) => storedShots.get(id) ?? null),
+    createOrReuseScreenshotRequest: vi.fn(async ({ userId, requestedBy }) => ({
+      created: true,
+      request: {
+        id: REQ_ID,
+        user_id: userId,
+        requested_by: requestedBy,
+        status: 'pending',
+        failure_reason: null,
+        created_at: new Date(),
+        expires_at: new Date(Date.now() + 60_000),
+        completed_at: null,
+        screenshot_id: null
+      }
+    })),
+    getPendingScreenshotRequestsForUser: vi.fn(async (userId: string) => [
+      {
+        id: REQ_ID,
+        user_id: userId,
+        requested_by: ADMIN_ID,
+        status: 'pending',
+        failure_reason: null,
+        created_at: new Date(),
+        expires_at: new Date(Date.now() + 60_000),
+        completed_at: null,
+        screenshot_id: null
+      }
+    ]),
+    getScreenshotRequestById: vi.fn(async (id: string) => {
+      if (id === REQ_ID) {
+        return {
+          id: REQ_ID,
+          user_id: EMP_ID,
+          requested_by: ADMIN_ID,
+          status: 'pending',
+          failure_reason: null,
+          created_at: new Date(),
+          expires_at: new Date(Date.now() + 60_000),
+          completed_at: null,
+          screenshot_id: null
+        }
+      }
+      return null
+    }),
+    expireScreenshotRequestById: vi.fn(async (id: string) => {
+      if (id === REQ_ID) {
+        return {
+          id: REQ_ID,
+          user_id: EMP_ID,
+          requested_by: ADMIN_ID,
+          status: 'expired',
+          failure_reason: null,
+          created_at: new Date(),
+          expires_at: new Date(),
+          completed_at: null,
+          screenshot_id: null
+        }
+      }
+      return null
+    }),
+    getTimeEntryForScreenshot: vi.fn(async (id: string) => {
+      if (id === ENTRY_ID) {
+        return {
+          id: ENTRY_ID,
+          user_id: EMP_ID,
+          status: 'running',
+          started_at: new Date(Date.now() - 10_000)
+        }
+      }
+      return null
+    }),
+    insertScreenshotWithCapAndUpload: vi.fn(async (params) => {
+      if (params.id === LIMIT_SHOT_ID) {
+        return { status: 'limit_reached', count: 50, max: 50 }
+      }
+      const row = {
+        id: params.id,
+        entry_id: params.entryId,
+        user_id: params.userId,
+        captured_at: params.capturedAt,
+        storage_path: params.storagePath,
+        size_bytes: params.sizeBytes,
+        width: params.width,
+        height: params.height,
+        created_at: new Date()
+      }
+      storedShots.set(params.id, row)
+      return { status: 'inserted', row }
+    }),
+    deleteUserScreenshots: vi.fn(async (userId: string) => {
+      let deletedCount = 0
+      for (const [id, row] of Array.from(storedShots.entries())) {
+        if (row.user_id === userId) {
+          storedShots.delete(id)
+          deletedCount += 1
+        }
+      }
+      return { deletedCount, failedCount: 0 }
+    }),
+    listScreenshots: vi.fn(async (filter: { userId?: string }) => {
+      const items = Array.from(storedShots.values()).filter(
+        (s) => !filter.userId || s.user_id === filter.userId
+      )
+      return {
+        items,
+        total: items.length
+      }
+    }),
+    logScreenshotAccess: vi.fn(async () => {})
+  }
+})
+
+import { createApp } from '../src/app.js'
+import { signAccessToken } from '../src/services/authService.js'
+
+const VALID_JPEG = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46])
+
+describe('automatic screenshot routes workflow', () => {
+  const app = createApp()
+  let adminToken: string
+  let empToken: string
+
+  beforeEach(() => {
+    storedShots.clear()
+    adminToken = signAccessToken({ sub: ADMIN_ID, role: 'admin', did: 'dev-admin' }).token
+    empToken = signAccessToken({ sub: EMP_ID, role: 'employee', did: 'dev-emp' }).token
+  })
+
+  afterEach(() => {
+    vi.restoreAllMocks()
+  })
+
+  it('triggers capture commands as admin (for self or employee) and forbids employees', async () => {
+    const empRes = await request(app)
+      .post('/api/screenshots/requests')
+      .set('Authorization', `Bearer ${empToken}`)
+      .send({ user_id: EMP_ID })
+    expect(empRes.status).toBe(403)
+
+    const adminForEmpRes = await request(app)
+      .post('/api/screenshots/requests')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ user_id: EMP_ID })
+    expect(adminForEmpRes.status).toBe(201)
+    expect(adminForEmpRes.body.request.id).toBe(REQ_ID)
+
+    const adminForSelfRes = await request(app)
+      .post('/api/screenshots/requests')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ user_id: ADMIN_ID })
+    expect(adminForSelfRes.status).toBe(201)
+
+    const pendingRes = await request(app)
+      .get('/api/screenshots/requests/pending')
+      .set('Authorization', `Bearer ${empToken}`)
+    expect(pendingRes.status).toBe(200)
+    expect(pendingRes.body.requests).toHaveLength(1)
+    expect(pendingRes.body.requests[0].user_id).toBe(EMP_ID)
+
+    const expireRes = await request(app)
+      .post(`/api/screenshots/requests/${REQ_ID}/expire`)
+      .set('Authorization', `Bearer ${adminToken}`)
+    expect(expireRes.status).toBe(200)
+    expect(expireRes.body.request.status).toBe('expired')
+  })
+
+  it('uploads an automatic screenshot (201) without request_id, deduplicates (200), and lets admin view it', async () => {
+    const capturedAt = new Date().toISOString()
+    const query = `entry_id=${ENTRY_ID}&captured_at=${encodeURIComponent(capturedAt)}&width=1280&height=720`
+
+    const uploadRes = await request(app)
+      .post(`/api/screenshots/${SHOT_ID}?${query}`)
+      .set('Authorization', `Bearer ${empToken}`)
+      .set('Content-Type', 'image/jpeg')
+      .send(VALID_JPEG)
+    expect(uploadRes.status).toBe(201)
+    expect(uploadRes.body.screenshot.id).toBe(SHOT_ID)
+
+    const dedupeRes = await request(app)
+      .post(`/api/screenshots/${SHOT_ID}?${query}`)
+      .set('Authorization', `Bearer ${empToken}`)
+      .set('Content-Type', 'image/jpeg')
+      .send(VALID_JPEG)
+    expect(dedupeRes.status).toBe(200)
+    expect(dedupeRes.body.deduplicated).toBe(true)
+
+    const adminSettingsForbidden = await request(app)
+      .put(`/api/admin/users/${EMP_ID}/screenshot-settings`)
+      .set('Authorization', `Bearer ${empToken}`)
+      .send({ enabled: true, interval_minutes: 10 })
+    expect(adminSettingsForbidden.status).toBe(403)
+
+    const listRes = await request(app)
+      .get(`/api/screenshots?user_id=${EMP_ID}`)
+      .set('Authorization', `Bearer ${adminToken}`)
+    expect(listRes.status).toBe(200)
+    expect(listRes.body.items).toHaveLength(1)
+
+    const urlRes = await request(app)
+      .get(`/api/screenshots/${SHOT_ID}/url`)
+      .set('Authorization', `Bearer ${adminToken}`)
+    expect(urlRes.status).toBe(200)
+    expect(urlRes.body.url).toContain(SHOT_ID)
+  })
+
+  it('handles 409 limit reached, 400 invalid ID, and 404 nonexistent entry or screenshot', async () => {
+    const capturedAt = new Date().toISOString()
+
+    const limitRes = await request(app)
+      .post(`/api/screenshots/${LIMIT_SHOT_ID}?entry_id=${ENTRY_ID}&captured_at=${encodeURIComponent(capturedAt)}`)
+      .set('Authorization', `Bearer ${empToken}`)
+      .set('Content-Type', 'image/jpeg')
+      .send(VALID_JPEG)
+    expect(limitRes.status).toBe(409)
+    expect(limitRes.body.code).toBe('LIMIT_REACHED')
+
+    const invalidIdRes = await request(app)
+      .post(`/api/screenshots/not-a-uuid?entry_id=${ENTRY_ID}&captured_at=${encodeURIComponent(capturedAt)}`)
+      .set('Authorization', `Bearer ${empToken}`)
+      .set('Content-Type', 'image/jpeg')
+      .send(VALID_JPEG)
+    expect(invalidIdRes.status).toBe(400)
+
+    const missingEntryRes = await request(app)
+      .post(`/api/screenshots/${SHOT_ID}?entry_id=${MISSING_ENTRY_ID}&captured_at=${encodeURIComponent(capturedAt)}`)
+      .set('Authorization', `Bearer ${empToken}`)
+      .set('Content-Type', 'image/jpeg')
+      .send(VALID_JPEG)
+    expect(missingEntryRes.status).toBe(404)
+    expect(missingEntryRes.body.error).toBe('Time entry not found')
+
+    const missingShotUrlRes = await request(app)
+      .get(`/api/screenshots/${MISSING_SHOT_ID}/url`)
+      .set('Authorization', `Bearer ${adminToken}`)
+    expect(missingShotUrlRes.status).toBe(404)
+  })
+
+  it('returns max_per_user=10 in list/settings and deletes only the selected user screenshots on Delete All', async () => {
+    const capturedAt = new Date().toISOString()
+    const query = `entry_id=${ENTRY_ID}&captured_at=${encodeURIComponent(capturedAt)}`
+
+    // Seed another user's screenshot to verify Delete All does not touch it
+    storedShots.set('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', {
+      id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+      entry_id: ENTRY_ID,
+      user_id: ADMIN_ID,
+      captured_at: new Date(),
+      storage_path: 'admin/shot.jpg',
+      size_bytes: 10,
+      width: 1280,
+      height: 720,
+      created_at: new Date()
+    })
+
+    await request(app)
+      .post(`/api/screenshots/${SHOT_ID}?${query}`)
+      .set('Authorization', `Bearer ${empToken}`)
+      .set('Content-Type', 'image/jpeg')
+      .send(VALID_JPEG)
+
+    const settingsRes = await request(app)
+      .get('/api/screenshots/settings')
+      .set('Authorization', `Bearer ${empToken}`)
+    expect(settingsRes.status).toBe(200)
+    expect(settingsRes.body.stored_count).toBe(1)
+    expect(settingsRes.body.max_per_user).toBe(10)
+
+    const listBefore = await request(app)
+      .get(`/api/screenshots?user_id=${EMP_ID}`)
+      .set('Authorization', `Bearer ${adminToken}`)
+    expect(listBefore.status).toBe(200)
+    expect(listBefore.body.total).toBe(1)
+    expect(listBefore.body.max_per_user).toBe(10)
+
+    const delRes = await request(app)
+      .delete(`/api/screenshots?user_id=${EMP_ID}&all=true`)
+      .set('Authorization', `Bearer ${adminToken}`)
+    expect(delRes.status).toBe(200)
+    expect(delRes.body).toEqual({ success: true, deleted_count: 1, failed_count: 0 })
+
+    // Admin's own screenshot is untouched
+    expect(storedShots.has('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa')).toBe(true)
+    expect(storedShots.has(SHOT_ID)).toBe(false)
+  })
+})

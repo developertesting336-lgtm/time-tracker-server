@@ -4,6 +4,8 @@
 
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import dotenv from 'dotenv'
+import fs from 'fs'
+import path from 'path'
 import pg from 'pg'
 import crypto from 'crypto'
 import { spawnSync } from 'child_process'
@@ -32,7 +34,9 @@ const ALLOWED_TABLES = new Set([
   'users',
   'refresh_tokens',
   'project_members',
-  'input_buckets'
+  'input_buckets',
+  'admin_permissions',
+  'audit_logs'
 ])
 
 function stripQuotesAndTrim(val: string): string {
@@ -44,6 +48,11 @@ function stripQuotesAndTrim(val: string): string {
     return trimmed.slice(1, -1).trim()
   }
   return trimmed
+}
+
+function getDbIdentity(rawUrl: string): string {
+  const u = new URL(stripQuotesAndTrim(rawUrl))
+  return `${u.hostname.toLowerCase()}|${u.pathname.replace(/^\//, '')}|${decodeURIComponent(u.username || '')}`
 }
 
 function assertSafeTestDb(): string {
@@ -66,6 +75,20 @@ function assertSafeTestDb(): string {
   const parsedHost = new URL(testUrl).hostname
   if (parsedHost !== allowlistHost) {
     throw new Error('Aborting: host mismatch')
+  }
+
+  const devEnvPath = path.resolve(process.cwd(), '.env')
+  if (!fs.existsSync(devEnvPath)) {
+    throw new Error('Aborting: .env not found; cannot verify TEST_DATABASE_URL differs from DATABASE_URL')
+  }
+  const devEnv = dotenv.parse(fs.readFileSync(devEnvPath))
+  if (!devEnv.DATABASE_URL) {
+    throw new Error('Aborting: DATABASE_URL missing in .env; cannot verify distinct test database')
+  }
+  if (getDbIdentity(testUrl) === getDbIdentity(devEnv.DATABASE_URL)) {
+    throw new Error(
+      'Aborting: TEST_DATABASE_URL must have a different database identity (host + db + username) than DATABASE_URL in .env'
+    )
   }
 
   return testUrl
@@ -121,11 +144,12 @@ describe('PostgreSQL Migrations (real Postgres)', () => {
     const migRes1 = await pool.query<{ version: number; name: string; applied_at: Date }>(
       'SELECT version, name, applied_at FROM schema_migrations ORDER BY version ASC'
     )
-    expect(migRes1.rows.map((r) => r.version)).toEqual([1, 2, 3, 4])
+    expect(migRes1.rows.map((r) => r.version)).toEqual([1, 2, 3, 4, 8, 9])
     expect(migRes1.rows[0].name).toBe('initial_schema')
     expect(migRes1.rows[1].name).toBe('auth_roles_and_rls')
     expect(migRes1.rows[2].name).toBe('projects_members_and_flags')
     expect(migRes1.rows[3].name).toBe('input_buckets_and_rls')
+    expect(migRes1.rows[4].name).toBe('super_admin_and_audit')
 
     const rlsRes = await pool.query<{ relname: string; relrowsecurity: boolean }>(
       `SELECT relname, relrowsecurity FROM pg_class
@@ -149,11 +173,12 @@ describe('PostgreSQL Migrations (real Postgres)', () => {
     const migRes2 = await pool2.query<{ version: number; name: string; applied_at: Date }>(
       'SELECT version, name, applied_at FROM schema_migrations ORDER BY version ASC'
     )
-    expect(migRes2.rows).toHaveLength(4)
+    expect(migRes2.rows).toHaveLength(5)
     expect(migRes2.rows[0].applied_at.getTime()).toBe(migRes1.rows[0].applied_at.getTime())
     expect(migRes2.rows[1].applied_at.getTime()).toBe(migRes1.rows[1].applied_at.getTime())
     expect(migRes2.rows[2].applied_at.getTime()).toBe(migRes1.rows[2].applied_at.getTime())
     expect(migRes2.rows[3].applied_at.getTime()).toBe(migRes1.rows[3].applied_at.getTime())
+    expect(migRes2.rows[4].applied_at.getTime()).toBe(migRes1.rows[4].applied_at.getTime())
 
     const projRes2 = await pool2.query<{ count: string }>('SELECT COUNT(*) as count FROM projects')
     expect(Number(projRes2.rows[0].count)).toBe(3)
