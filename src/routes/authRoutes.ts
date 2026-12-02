@@ -2,7 +2,7 @@
 // User login/refresh/logout/password routes and gated legacy device registration.
 
 import { Router, Request, Response } from 'express'
-import rateLimit from 'express-rate-limit'
+import rateLimit, { ipKeyGenerator } from 'express-rate-limit'
 import {
   ChangePasswordSchema,
   LoginSchema,
@@ -25,7 +25,8 @@ import {
   updateUserPasswordAndRevokeOtherTokens
 } from '../db.js'
 import {
-  getRefreshTokenTtlDays
+  getRefreshTokenTtlDays,
+  isSuperAdminEnabled
 } from '../config.js'
 import {
   equalizeUnknownUserTiming,
@@ -47,6 +48,18 @@ const authIpLimiter = rateLimit({
   message: { error: 'Too many authentication attempts, please try again later' }
 })
 
+const loginIpEmailLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 15,
+  standardHeaders: true,
+  legacyHeaders: false,
+  keyGenerator: (req: Request): string => {
+    const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : ''
+    return `${ipKeyGenerator(req.ip || '127.0.0.1')}:${email}`
+  },
+  message: { error: 'Too many login attempts for this account, please try again later' }
+})
+
 const GENERIC_LOGIN_ERROR = 'Invalid email or password'
 
 function computeRefreshExpiry(): Date {
@@ -57,7 +70,7 @@ function computeRefreshExpiry(): Date {
 /**
  * POST /api/auth/login
  */
-authRouter.post('/login', authIpLimiter, async (req: Request, res: Response): Promise<void> => {
+authRouter.post('/login', authIpLimiter, loginIpEmailLimiter, async (req: Request, res: Response): Promise<void> => {
   if (isUsingMemoryFallback()) {
     res.status(503).json({ error: 'Authentication is unavailable in memory-fallback mode' })
     return
@@ -98,6 +111,16 @@ authRouter.post('/login', authIpLimiter, async (req: Request, res: Response): Pr
 
     if (!user.is_active) {
       res.status(401).json({ error: GENERIC_LOGIN_ERROR })
+      return
+    }
+
+    if (user.role === 'super_admin' && !isSuperAdminEnabled()) {
+      res.status(401).json({ error: GENERIC_LOGIN_ERROR })
+      return
+    }
+
+    if (user.status === 'blocked') {
+      res.status(403).json({ code: 'ACCOUNT_BLOCKED', error: 'Account is blocked' })
       return
     }
 
@@ -186,6 +209,16 @@ authRouter.post('/refresh', authIpLimiter, async (req: Request, res: Response): 
 
     if (!user || !user.is_active || !device || device.revoked_at !== null) {
       res.status(401).json({ error: 'Session is no longer active' })
+      return
+    }
+
+    if (user.role === 'super_admin' && !isSuperAdminEnabled()) {
+      res.status(403).json({ error: 'Super admin feature is disabled' })
+      return
+    }
+
+    if (user.status === 'blocked') {
+      res.status(403).json({ code: 'ACCOUNT_BLOCKED', error: 'Account is blocked' })
       return
     }
 

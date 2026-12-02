@@ -13,6 +13,7 @@ let useMemoryFallback = false
 
 // In-memory tables for fallback/testing
 const memDevices = new Map<string, DeviceRecord>()
+const memUsers = new Map<string, UserRecord>()
 const memProjects = new Map<string, { id: string; name: string }>()
 const memEntries = new Map<string, { entry: TimeEntryWire; deviceId: string }>()
 const memSegments = new Map<string, any>()
@@ -189,10 +190,17 @@ export async function findOrCreateUserDevice(
 }
 
 export async function getUserByEmail(email: string): Promise<UserRecord | null> {
-  if (!pool) return null
+  if (useMemoryFallback || !pool) {
+    const target = email.trim().toLowerCase()
+    for (const u of memUsers.values()) {
+      if (u.email.toLowerCase() === target) return u
+    }
+    return null
+  }
   const res = await pool.query<UserRecord>(
     `SELECT id, email, name, password_hash, role, is_active, must_change_password,
-            failed_login_count, locked_until, created_at, updated_at
+            failed_login_count, locked_until, status, blocked_at, blocked_by, admin_id, scope_mode,
+            created_at, updated_at
      FROM users WHERE lower(email) = lower($1) LIMIT 1`,
     [email]
   )
@@ -200,10 +208,13 @@ export async function getUserByEmail(email: string): Promise<UserRecord | null> 
 }
 
 export async function getUserById(userId: string): Promise<UserRecord | null> {
-  if (!pool) return null
+  if (useMemoryFallback || !pool) {
+    return memUsers.get(userId) || null
+  }
   const res = await pool.query<UserRecord>(
     `SELECT id, email, name, password_hash, role, is_active, must_change_password,
-            failed_login_count, locked_until, created_at, updated_at
+            failed_login_count, locked_until, status, blocked_at, blocked_by, admin_id, scope_mode,
+            created_at, updated_at
      FROM users WHERE id = $1 LIMIT 1`,
     [userId]
   )
@@ -855,19 +866,53 @@ export async function createUser(input: {
   email: string
   name: string
   passwordHash: string
-  role: 'admin' | 'manager' | 'employee'
+  role: 'super_admin' | 'admin' | 'manager' | 'employee'
   mustChangePassword?: boolean
+  adminId?: string | null
+  scopeMode?: 'all' | 'assigned'
 }): Promise<PublicUserRecord> {
-  if (!pool) throw new Error('PostgreSQL is required for user management')
   const normalizedEmail = input.email.trim().toLowerCase()
+  if (useMemoryFallback || !pool) {
+    const now = new Date()
+    const created: UserRecord = {
+      id: crypto.randomUUID(),
+      email: normalizedEmail,
+      name: input.name.trim(),
+      password_hash: input.passwordHash,
+      role: input.role,
+      is_active: true,
+      must_change_password: input.mustChangePassword ?? false,
+      failed_login_count: 0,
+      locked_until: null,
+      status: 'active',
+      blocked_at: null,
+      blocked_by: null,
+      admin_id: input.adminId ?? null,
+      scope_mode: input.scopeMode ?? 'all',
+      created_at: now,
+      updated_at: now
+    }
+    memUsers.set(created.id, created)
+    const { password_hash: _ph, ...pub } = created
+    return pub
+  }
   const client = await pool.connect()
   try {
     await client.query('BEGIN')
     const res = await client.query<PublicUserRecord>(
-      `INSERT INTO users (email, name, password_hash, role, must_change_password)
-       VALUES ($1, $2, $3, $4, $5)
-       RETURNING id, email, name, role, is_active, must_change_password, failed_login_count, locked_until, created_at, updated_at`,
-      [normalizedEmail, input.name.trim(), input.passwordHash, input.role, input.mustChangePassword ?? false]
+      `INSERT INTO users (email, name, password_hash, role, must_change_password, admin_id, scope_mode)
+       VALUES ($1, $2, $3, $4, $5, $6, $7)
+       RETURNING id, email, name, role, is_active, must_change_password, failed_login_count, locked_until,
+                 status, blocked_at, blocked_by, admin_id, scope_mode, created_at, updated_at`,
+      [
+        normalizedEmail,
+        input.name.trim(),
+        input.passwordHash,
+        input.role,
+        input.mustChangePassword ?? false,
+        input.adminId ?? null,
+        input.scopeMode ?? 'all'
+      ]
     )
     const created = res.rows[0]
     await client.query(
@@ -891,9 +936,14 @@ export async function createUser(input: {
 }
 
 export async function listUsers(): Promise<PublicUserRecord[]> {
-  if (!pool) throw new Error('PostgreSQL is required for user management')
+  if (useMemoryFallback || !pool) {
+    return Array.from(memUsers.values())
+      .sort((a, b) => b.created_at.getTime() - a.created_at.getTime())
+      .map(({ password_hash: _ph, ...pub }) => pub)
+  }
   const res = await pool.query<PublicUserRecord>(
-    `SELECT id, email, name, role, is_active, must_change_password, failed_login_count, locked_until, created_at, updated_at
+    `SELECT id, email, name, role, is_active, must_change_password, failed_login_count, locked_until,
+            status, blocked_at, blocked_by, admin_id, scope_mode, created_at, updated_at
      FROM users ORDER BY created_at DESC`
   )
   return res.rows
@@ -903,7 +953,16 @@ export async function updateUser(
   userId: string,
   updates: { name?: string; role?: 'admin' | 'manager' | 'employee'; is_active?: boolean }
 ): Promise<PublicUserRecord | null> {
-  if (!pool) throw new Error('PostgreSQL is required for user management')
+  if (useMemoryFallback || !pool) {
+    const existing = memUsers.get(userId)
+    if (!existing) return null
+    if (updates.name !== undefined) existing.name = updates.name.trim()
+    if (updates.role !== undefined) existing.role = updates.role
+    if (updates.is_active !== undefined) existing.is_active = updates.is_active
+    existing.updated_at = new Date()
+    const { password_hash: _ph, ...pub } = existing
+    return pub
+  }
   const client = await pool.connect()
   try {
     await client.query('BEGIN')
@@ -914,7 +973,8 @@ export async function updateUser(
            is_active = COALESCE($4, is_active),
            updated_at = NOW()
        WHERE id = $1
-       RETURNING id, email, name, role, is_active, must_change_password, failed_login_count, locked_until, created_at, updated_at`,
+       RETURNING id, email, name, role, is_active, must_change_password, failed_login_count, locked_until,
+                 status, blocked_at, blocked_by, admin_id, scope_mode, created_at, updated_at`,
       [userId, updates.name?.trim() ?? null, updates.role ?? null, updates.is_active ?? null]
     )
     if (!res.rows[0]) {

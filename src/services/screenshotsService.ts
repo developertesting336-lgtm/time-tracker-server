@@ -8,20 +8,25 @@ import {
   getScreenshotRetentionDays
 } from '../config.js'
 import { getScreenshotStorage } from './screenshotStorage.js'
-import type { UserRole } from '../types.js'
+import { canAccessUserInAssignedScope } from './scopeService.js'
+import { isAdminLike } from '../middleware/auth.js'
+import type { AdminScopeMode, UserRole } from '../types.js'
 
 export interface ScreenshotSettingsView {
   enabled: boolean
   interval_minutes: number
   consent_version_required: number
   consent_accepted: boolean
+  stored_count: number
+  max_per_user: number
 }
 
 export async function getUserScreenshotSettings(userId: string): Promise<ScreenshotSettingsView> {
   const pool = getPool()!
   const consentVersion = getScreenshotConsentVersion()
+  const maxPerUser = getScreenshotMaxPerUser()
 
-  const [settingsRes, consentRes] = await Promise.all([
+  const [settingsRes, consentRes, countRes] = await Promise.all([
     pool.query<{ enabled: boolean; interval_minutes: number }>(
       `SELECT enabled, interval_minutes FROM screenshot_settings WHERE user_id = $1 LIMIT 1`,
       [userId]
@@ -29,6 +34,10 @@ export async function getUserScreenshotSettings(userId: string): Promise<Screens
     pool.query(
       `SELECT 1 FROM screenshot_consents WHERE user_id = $1 AND consent_version = $2 LIMIT 1`,
       [userId, consentVersion]
+    ),
+    pool.query<{ count: number }>(
+      `SELECT COUNT(*)::int AS count FROM screenshots WHERE user_id = $1`,
+      [userId]
     )
   ])
 
@@ -37,7 +46,9 @@ export async function getUserScreenshotSettings(userId: string): Promise<Screens
     enabled: row ? Boolean(row.enabled) : false,
     interval_minutes: row ? Number(row.interval_minutes) : 10,
     consent_version_required: consentVersion,
-    consent_accepted: (consentRes.rowCount ?? 0) > 0
+    consent_accepted: (consentRes.rowCount ?? 0) > 0,
+    stored_count: Number(countRes.rows[0]?.count ?? 0),
+    max_per_user: maxPerUser
   }
 }
 
@@ -137,6 +148,7 @@ export type InsertScreenshotWithCapResult =
   | { status: 'inserted'; row: ScreenshotRecord }
   | { status: 'deduplicated'; row: ScreenshotRecord }
   | { status: 'forbidden_existing' }
+  | { status: 'request_expired' }
   | { status: 'limit_reached'; count: number; max: number }
 
 export async function insertScreenshotWithCapAndUpload(params: {
@@ -172,6 +184,37 @@ export async function insertScreenshotWithCapAndUpload(params: {
         return { status: 'forbidden_existing' }
       }
       return { status: 'deduplicated', row: existing }
+    }
+
+    if (params.requestId) {
+      const reqCheck = await client.query<{
+        status: string
+        screenshot_id: string | null
+      }>(
+        `SELECT status, screenshot_id
+         FROM screenshot_requests
+         WHERE id = $1 AND user_id = $2
+         LIMIT 1`,
+        [params.requestId, params.userId]
+      )
+      const reqRow = reqCheck.rows[0]
+      if (reqRow) {
+        if (reqRow.status === 'completed' && reqRow.screenshot_id) {
+          const shotForReq = await client.query<ScreenshotRecord>(
+            `SELECT id, entry_id, user_id, captured_at, storage_path, size_bytes, width, height, created_at
+             FROM screenshots WHERE id = $1 LIMIT 1`,
+            [reqRow.screenshot_id]
+          )
+          await client.query('COMMIT')
+          if (shotForReq.rows[0]) {
+            return { status: 'deduplicated', row: shotForReq.rows[0] }
+          }
+        }
+        if (reqRow.status === 'expired' || reqRow.status === 'failed') {
+          await client.query('COMMIT')
+          return { status: 'request_expired' }
+        }
+      }
     }
 
     const countRes = await client.query<{ count: number }>(
@@ -278,10 +321,21 @@ export async function bulkDeleteScreenshots(params: {
 export async function canViewScreenshot(
   viewerId: string,
   viewerRole: UserRole,
-  targetUserId: string
+  targetUserId: string,
+  viewerScopeMode: AdminScopeMode = 'all'
 ): Promise<boolean> {
-  if (viewerRole === 'admin') return true
+  if (viewerRole === 'super_admin') return true
   if (viewerRole === 'employee') return viewerId === targetUserId
+  if (viewerScopeMode === 'assigned') {
+    const inAssignedScope = await canAccessUserInAssignedScope(
+      viewerId,
+      viewerRole,
+      targetUserId,
+      viewerScopeMode
+    )
+    if (!inAssignedScope) return false
+  }
+  if (isAdminLike(viewerRole)) return true
   // manager: only users in projects they manage
   const pool = getPool()!
   const res = await pool.query(
@@ -300,6 +354,7 @@ export async function canViewScreenshot(
 export async function listScreenshots(filter: {
   viewerId: string
   viewerRole: UserRole
+  viewerScopeMode?: AdminScopeMode
   entryId?: string
   userId?: string
   from: Date
@@ -334,6 +389,13 @@ export async function listScreenshots(filter: {
           AND pm_mgr.role_in_project = 'manager'
           AND pm_usr.user_id = s.user_id
       )`
+    )
+  }
+
+  if (filter.viewerRole !== 'super_admin' && filter.viewerScopeMode === 'assigned') {
+    params.push(filter.viewerId)
+    conditions.push(
+      `EXISTS (SELECT 1 FROM users u_scope WHERE u_scope.id = s.user_id AND u_scope.admin_id = $${params.length})`
     )
   }
 
@@ -476,6 +538,21 @@ export async function getScreenshotRequestById(
   return res.rows[0] ?? null
 }
 
+export async function expireScreenshotRequestById(
+  id: string
+): Promise<ScreenshotRequestRecord | null> {
+  const pool = getPool()!
+  const res = await pool.query<ScreenshotRequestRecord>(
+    `UPDATE screenshot_requests
+     SET status = 'expired'
+     WHERE id = $1 AND status = 'pending'
+     RETURNING ${REQUEST_SELECT_COLS}`,
+    [id]
+  )
+  if (res.rows[0]) return res.rows[0]
+  return getScreenshotRequestById(id)
+}
+
 export function buildScreenshotDownloadFilename(
   userEmailOrName: string | null | undefined,
   capturedAt: Date,
@@ -548,32 +625,50 @@ export async function purgeExpiredScreenshots(
 export async function deleteUserScreenshots(
   userId: string,
   batchSize: number = 100
-): Promise<{ deletedCount: number }> {
+): Promise<{ deletedCount: number; failedCount: number }> {
   const pool = getPool()!
   const storage = getScreenshotStorage()
   let deletedCount = 0
+  let failedCount = 0
+  const failedIds: string[] = []
 
   while (true) {
     const batchRes = await pool.query<{ id: string; storage_path: string }>(
       `SELECT id, storage_path
        FROM screenshots
        WHERE user_id = $1
-       LIMIT $2`,
-      [userId, batchSize]
+         AND NOT (id = ANY($2::uuid[]))
+       LIMIT $3`,
+      [userId, failedIds, batchSize]
     )
 
     if (batchRes.rows.length === 0) break
 
+    const succeededIds: string[] = []
     for (const row of batchRes.rows) {
-      await storage.delete(row.storage_path)
+      try {
+        await storage.delete(row.storage_path)
+        succeededIds.push(row.id)
+      } catch (err) {
+        failedCount += 1
+        failedIds.push(row.id)
+        console.error(
+          `[screenshotsService] Failed to delete storage object ${row.storage_path}:`,
+          err instanceof Error ? err.message : String(err)
+        )
+      }
     }
 
-    const ids = batchRes.rows.map((r) => r.id)
-    await pool.query(`DELETE FROM screenshots WHERE id = ANY($1::uuid[])`, [ids])
-    deletedCount += ids.length
+    if (succeededIds.length > 0) {
+      await pool.query(`DELETE FROM screenshots WHERE user_id = $1 AND id = ANY($2::uuid[])`, [
+        userId,
+        succeededIds
+      ])
+      deletedCount += succeededIds.length
+    }
 
     if (batchRes.rows.length < batchSize) break
   }
 
-  return { deletedCount }
+  return { deletedCount, failedCount }
 }

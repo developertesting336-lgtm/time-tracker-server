@@ -3,8 +3,8 @@
 
 import express, { NextFunction, Request, Response, Router } from 'express'
 import { getUserById, isUsingMemoryFallback } from '../db.js'
-import { getScreenshotMaxBytes, getScreenshotSignedUrlTtlSeconds } from '../config.js'
-import { AuthenticatedRequest, requireAuth, requireRole } from '../middleware/auth.js'
+import { getScreenshotMaxBytes, getScreenshotMaxPerUser, getScreenshotSignedUrlTtlSeconds } from '../config.js'
+import { AuthenticatedRequest, isAdminLike, requireAuth, requireRole } from '../middleware/auth.js'
 import {
   CreateScreenshotRequestSchema,
   ListScreenshotsQuerySchema,
@@ -18,6 +18,8 @@ import {
   canViewScreenshot,
   createOrReuseScreenshotRequest,
   deleteScreenshotRow,
+  deleteUserScreenshots,
+  expireScreenshotRequestById,
   getPendingScreenshotRequestsForUser,
   getScreenshotById,
   getScreenshotRequestById,
@@ -157,7 +159,7 @@ screenshotsRouter.post(
 
     const parsed = CreateScreenshotRequestSchema.safeParse(req.body)
     if (!parsed.success) {
-      res.status(400).json({ error: 'Invalid screenshot request payload', details: parsed.error.format() })
+      res.status(400).json({ error: 'Invalid screenshot payload', details: parsed.error.format() })
       return
     }
 
@@ -187,12 +189,25 @@ screenshotsRouter.post(
         })
         return
       }
+      if (settings.stored_count >= settings.max_per_user) {
+        res.status(409).json({
+          code: 'LIMIT_REACHED',
+          count: settings.stored_count,
+          max: settings.max_per_user,
+          message: `Screenshot limit reached (${settings.stored_count}/${settings.max_per_user})`
+        })
+        return
+      }
 
       const { request, created } = await createOrReuseScreenshotRequest({
         userId: targetUserId,
         requestedBy: req.user.id
       })
       await logScreenshotAccess(null, req.user.id, 'request', request.id)
+
+      console.log(
+        `[screenshots] Capture command ${created ? 'created' : 'reused'}: requestId=${request.id} targetUserId=${targetUserId} requestedBy=${req.user.id} status=${request.status}`
+      )
 
       res.status(created ? 201 : 200).json({
         request,
@@ -203,7 +218,7 @@ screenshotsRouter.post(
         '[screenshotsRoutes] POST /screenshots/requests error:',
         err instanceof Error ? err.message : String(err)
       )
-      res.status(500).json({ error: 'Failed to create screenshot request' })
+      res.status(500).json({ error: 'Failed to trigger screenshot capture' })
     }
   }
 )
@@ -223,13 +238,18 @@ screenshotsRouter.get(
 
     try {
       const requests = await getPendingScreenshotRequestsForUser(req.user.id)
+      if (requests.length > 0) {
+        console.log(
+          `[screenshots] Delivering ${requests.length} pending command(s) to desktopUserId=${req.user.id} requestIds=${requests.map((r) => r.id).join(',')}`
+        )
+      }
       res.json({ requests })
     } catch (err) {
       console.error(
         '[screenshotsRoutes] GET /screenshots/requests/pending error:',
         err instanceof Error ? err.message : String(err)
       )
-      res.status(500).json({ error: 'Failed to retrieve pending screenshot requests' })
+      res.status(500).json({ error: 'Failed to retrieve pending screenshot commands' })
     }
   }
 )
@@ -256,13 +276,13 @@ screenshotsRouter.get(
     try {
       const request = await getScreenshotRequestById(idResult.data)
       if (!request) {
-        res.status(404).json({ error: 'Screenshot request not found' })
+        res.status(404).json({ error: 'Screenshot command not found' })
         return
       }
 
       const isRequester = request.requested_by === req.user.id
       const isPrivilegedViewer =
-        (req.user.role === 'admin' || req.user.role === 'manager') &&
+        (isAdminLike(req.user.role) || req.user.role === 'manager') &&
         (await canViewScreenshot(req.user.id, req.user.role, request.user_id))
 
       if (!isRequester && !isPrivilegedViewer) {
@@ -276,7 +296,58 @@ screenshotsRouter.get(
         '[screenshotsRoutes] GET /screenshots/requests/:id error:',
         err instanceof Error ? err.message : String(err)
       )
-      res.status(500).json({ error: 'Failed to retrieve screenshot request' })
+      res.status(500).json({ error: 'Failed to retrieve screenshot status' })
+    }
+  }
+)
+
+screenshotsRouter.post(
+  '/screenshots/requests/:id/expire',
+  requireAuth,
+  async (req: AuthenticatedRequest, res: Response): Promise<void> => {
+    if (isUsingMemoryFallback()) {
+      res.status(503).json({ error: 'Screenshots require PostgreSQL' })
+      return
+    }
+    if (!req.user) {
+      res.status(401).json({ error: 'User authentication required' })
+      return
+    }
+
+    const idResult = UuidSchema.safeParse(req.params.id)
+    if (!idResult.success) {
+      res.status(400).json({ error: 'Invalid request ID' })
+      return
+    }
+
+    try {
+      const existing = await getScreenshotRequestById(idResult.data)
+      if (!existing) {
+        res.status(404).json({ error: 'Screenshot command not found' })
+        return
+      }
+
+      const isRequester = existing.requested_by === req.user.id
+      const isPrivilegedViewer =
+        (isAdminLike(req.user.role) || req.user.role === 'manager') &&
+        (await canViewScreenshot(req.user.id, req.user.role, existing.user_id))
+
+      if (!isRequester && !isPrivilegedViewer) {
+        res.status(403).json({ error: 'Forbidden' })
+        return
+      }
+
+      const updated = await expireScreenshotRequestById(idResult.data)
+      console.log(
+        `[screenshots] Capture command expired by client timeout: requestId=${idResult.data} targetUserId=${existing.user_id} requestedBy=${req.user.id} finalStatus=${updated?.status ?? 'unknown'}`
+      )
+      res.json({ request: updated })
+    } catch (err) {
+      console.error(
+        '[screenshotsRoutes] POST /screenshots/requests/:id/expire error:',
+        err instanceof Error ? err.message : String(err)
+      )
+      res.status(500).json({ error: 'Failed to expire screenshot command' })
     }
   }
 )
@@ -476,11 +547,24 @@ screenshotsRouter.post(
         res.status(403).json({ error: 'Screenshot ID belongs to another user' })
         return
       }
+      if (outcome.status === 'request_expired') {
+        res.status(409).json({
+          error: 'request_expired',
+          message: 'Screenshot command has expired and can no longer be fulfilled'
+        })
+        return
+      }
       if (outcome.status === 'deduplicated') {
+        console.log(
+          `[screenshots] Upload deduplicated: screenshotId=${outcome.row.id} userId=${req.user.id} requestId=${requestId ?? 'none'} finalStatus=deduplicated`
+        )
         res.status(200).json({ screenshot: outcome.row, deduplicated: true })
         return
       }
       if (outcome.status === 'limit_reached') {
+        console.warn(
+          `[screenshots] Upload rejected (limit reached): userId=${req.user.id} requestId=${requestId ?? 'none'} count=${outcome.count}/${outcome.max} finalStatus=limit_reached`
+        )
         res.status(409).json({
           code: 'LIMIT_REACHED',
           count: outcome.count,
@@ -490,6 +574,9 @@ screenshotsRouter.post(
         return
       }
 
+      console.log(
+        `[screenshots] Upload completed: screenshotId=${outcome.row.id} userId=${req.user.id} entryId=${entryId} requestId=${requestId ?? 'none'} finalStatus=completed`
+      )
       res.status(201).json({ screenshot: outcome.row })
     } catch (err) {
       console.error(
@@ -537,7 +624,10 @@ screenshotsRouter.get(
         limit: parsed.data.limit,
         offset: parsed.data.offset
       })
-      res.json(result)
+      res.json({
+        ...result,
+        max_per_user: getScreenshotMaxPerUser()
+      })
     } catch (err) {
       console.error(
         '[screenshotsRoutes] GET /screenshots error:',
@@ -746,7 +836,7 @@ screenshotsRouter.delete(
     const targetUserId = userIdResult.data
 
     const isOwner = targetUserId === req.user.id
-    const isAdmin = req.user.role === 'admin'
+    const isAdmin = isAdminLike(req.user.role)
     if (!isOwner && !isAdmin) {
       res.status(403).json({ error: 'Forbidden' })
       return
@@ -754,9 +844,36 @@ screenshotsRouter.delete(
 
     const rawIds = typeof req.query.ids === 'string' ? req.query.ids.trim() : undefined
     const rawOldest = typeof req.query.oldest === 'string' ? req.query.oldest.trim() : undefined
+    const deleteAll = req.query.all === 'true'
 
-    if ((rawIds && rawOldest) || (!rawIds && !rawOldest)) {
-      res.status(400).json({ error: 'Provide either ids or oldest query parameter' })
+    const modeCount = (rawIds ? 1 : 0) + (rawOldest ? 1 : 0) + (deleteAll ? 1 : 0)
+    if (modeCount !== 1) {
+      res.status(400).json({ error: 'Provide exactly one of ids, oldest, or all=true' })
+      return
+    }
+
+    if (deleteAll) {
+      try {
+        const { deletedCount, failedCount } = await deleteUserScreenshots(targetUserId)
+        if (deletedCount > 0) {
+          await logScreenshotAccess(null, req.user.id, 'delete')
+        }
+        if (failedCount > 0) {
+          res.status(500).json({
+            error: `Deleted ${deletedCount} screenshots, but failed to delete ${failedCount} screenshot(s).`,
+            deleted_count: deletedCount,
+            failed_count: failedCount
+          })
+          return
+        }
+        res.json({ success: true, deleted_count: deletedCount, failed_count: 0 })
+      } catch (err) {
+        console.error(
+          '[screenshotsRoutes] DELETE /screenshots?all=true error:',
+          err instanceof Error ? err.message : String(err)
+        )
+        res.status(500).json({ error: 'Failed to delete user screenshots' })
+      }
       return
     }
 
@@ -833,7 +950,7 @@ screenshotsRouter.delete(
       }
 
       const isOwner = screenshot.user_id === req.user.id
-      const isAdmin = req.user.role === 'admin'
+      const isAdmin = isAdminLike(req.user.role)
       if (!isOwner && !isAdmin) {
         res.status(403).json({ error: 'Forbidden' })
         return

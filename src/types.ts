@@ -76,8 +76,11 @@ export const SyncPushSchema = z.object({
 
 export type SyncPushInput = z.infer<typeof SyncPushSchema>
 
-export type UserRole = 'admin' | 'manager' | 'employee'
+export type UserRole = 'super_admin' | 'admin' | 'manager' | 'employee'
+export type UserStatus = 'active' | 'blocked'
+export type AdminScopeMode = 'all' | 'assigned'
 
+// Existing /api/users create/update schema intentionally excludes 'super_admin'
 export const UserRoleSchema = z.enum(['admin', 'manager', 'employee'])
 
 export const LoginSchema = z.object({
@@ -174,6 +177,12 @@ export interface UserRecord {
   must_change_password: boolean
   failed_login_count: number
   locked_until: Date | null
+  status?: UserStatus
+  blocked_at?: Date | null
+  blocked_by?: string | null
+  cascade_blocked_by?: string | null
+  admin_id?: string | null
+  scope_mode?: AdminScopeMode
   created_at: Date
   updated_at: Date
 }

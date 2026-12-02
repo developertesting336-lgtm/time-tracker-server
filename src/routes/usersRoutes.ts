@@ -10,6 +10,7 @@ import {
 } from '../types.js'
 import {
   createUser,
+  getUserById,
   isUsingMemoryFallback,
   listUsers,
   resetUserPassword,
@@ -101,6 +102,16 @@ usersRouter.patch('/users/:id', async (req: AuthenticatedRequest, res: Response)
   }
 
   try {
+    const existingTarget = await getUserById(targetId)
+    if (!existingTarget) {
+      res.status(404).json({ error: 'User not found' })
+      return
+    }
+    if (existingTarget.role === 'super_admin') {
+      res.status(403).json({ error: 'Cannot modify a super_admin account' })
+      return
+    }
+
     const updated = await updateUser(targetId, parseResult.data)
     if (!updated) {
       res.status(404).json({ error: 'User not found' })
@@ -137,6 +148,16 @@ usersRouter.post(
     }
 
     try {
+      const existingTarget = await getUserById(idResult.data)
+      if (!existingTarget) {
+        res.status(404).json({ error: 'User not found' })
+        return
+      }
+      if (existingTarget.role === 'super_admin') {
+        res.status(403).json({ error: 'Cannot reset password for a super_admin account' })
+        return
+      }
+
       const passwordHash = await hashPassword(parseResult.data.temporary_password)
       const ok = await resetUserPassword(idResult.data, passwordHash)
       if (!ok) {

@@ -207,6 +207,79 @@ export const MIGRATIONS: Migration[] = [
         END IF;
       END $$;
     `
+  },
+  {
+    version: 8,
+    name: 'super_admin_and_audit',
+    sql: `
+      -- Allow super_admin in users.role
+      ALTER TABLE users DROP CONSTRAINT IF EXISTS users_role_check;
+      ALTER TABLE users
+        ADD CONSTRAINT users_role_check CHECK (role IN ('super_admin', 'admin', 'manager', 'employee'));
+
+      -- Additive user status, blocking, admin assignment, and opt-in admin scoping
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'active';
+      ALTER TABLE users DROP CONSTRAINT IF EXISTS users_status_check;
+      ALTER TABLE users ADD CONSTRAINT users_status_check CHECK (status IN ('active', 'blocked'));
+
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS blocked_at TIMESTAMPTZ;
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS blocked_by UUID REFERENCES users(id) ON DELETE SET NULL;
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS admin_id UUID REFERENCES users(id) ON DELETE SET NULL;
+
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS scope_mode TEXT NOT NULL DEFAULT 'all';
+      ALTER TABLE users DROP CONSTRAINT IF EXISTS users_scope_mode_check;
+      ALTER TABLE users ADD CONSTRAINT users_scope_mode_check CHECK (scope_mode IN ('all', 'assigned'));
+
+      CREATE INDEX IF NOT EXISTS idx_users_admin_id ON users(admin_id);
+      CREATE INDEX IF NOT EXISTS idx_users_status ON users(status);
+
+      -- Fine-grained permissions per admin
+      CREATE TABLE IF NOT EXISTS admin_permissions (
+        user_id UUID PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+        view_screenshots BOOLEAN NOT NULL DEFAULT true,
+        create_users BOOLEAN NOT NULL DEFAULT true,
+        export_reports BOOLEAN NOT NULL DEFAULT true,
+        edit_projects BOOLEAN NOT NULL DEFAULT true,
+        updated_by UUID REFERENCES users(id) ON DELETE SET NULL,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+
+      -- Immutable audit log for Super Admin / Admin mutations
+      CREATE TABLE IF NOT EXISTS audit_logs (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        actor_id UUID REFERENCES users(id) ON DELETE SET NULL,
+        action TEXT NOT NULL,
+        target_type TEXT NOT NULL,
+        target_id TEXT,
+        metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_audit_logs_created_at ON audit_logs(created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_audit_logs_actor_id ON audit_logs(actor_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_audit_logs_target ON audit_logs(target_type, target_id);
+
+      ALTER TABLE admin_permissions ENABLE ROW LEVEL SECURITY;
+      ALTER TABLE audit_logs ENABLE ROW LEVEL SECURITY;
+
+      DO $$
+      BEGIN
+        IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon') THEN
+          REVOKE ALL ON admin_permissions, audit_logs FROM anon;
+        END IF;
+        IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticated') THEN
+          REVOKE ALL ON admin_permissions, audit_logs FROM authenticated;
+        END IF;
+      END $$;
+    `
+  },
+  {
+    version: 9,
+    name: 'cascade_block_marker',
+    sql: `
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS cascade_blocked_by UUID REFERENCES users(id) ON DELETE SET NULL;
+      CREATE INDEX IF NOT EXISTS idx_users_cascade_blocked_by ON users(cascade_blocked_by);
+    `
   }
 ]
 

@@ -69,7 +69,7 @@ export function verifyAccessToken(token: string): AccessTokenClaims | null {
     ) {
       return null
     }
-    if (!['admin', 'manager', 'employee'].includes(decoded.role)) {
+    if (!['super_admin', 'admin', 'manager', 'employee'].includes(decoded.role)) {
       return null
     }
     return {

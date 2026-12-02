@@ -82,3 +82,7 @@ export function getSupabaseUrl(): string {
 export function getSupabaseServiceRoleKey(): string {
   return process.env.SUPABASE_SERVICE_ROLE_KEY || ''
 }
+
+export function isSuperAdminEnabled(): boolean {
+  return process.env.ENABLE_SUPER_ADMIN === 'true'
+}

@@ -3,7 +3,7 @@
 
 import { Router, Response } from 'express'
 import { getAllEntries } from '../db.js'
-import { AuthenticatedRequest, requireAuth } from '../middleware/auth.js'
+import { AuthenticatedRequest, isAdminLike, requireAuth } from '../middleware/auth.js'
 
 export const entriesRouter = Router()
 
@@ -18,7 +18,7 @@ entriesRouter.get('/entries', requireAuth, async (req: AuthenticatedRequest, res
 
     let scope: { userId?: string; deviceId?: string } | undefined
     if (req.user) {
-      if (req.user.role !== 'admin') {
+      if (!isAdminLike(req.user.role)) {
         scope = { userId: req.user.id }
       }
     } else if (req.device?.id) {

@@ -24,7 +24,7 @@ import {
   updateProjectById,
   upsertProjectMember
 } from '../db.js'
-import { AuthenticatedRequest, requireAuth, requireRole } from '../middleware/auth.js'
+import { AuthenticatedRequest, isAdminLike, requireAuth, requireRole } from '../middleware/auth.js'
 
 export const projectsRouter = Router()
 
@@ -35,7 +35,7 @@ async function canManageProject(
   const project = await getProjectById(projectId)
   if (!project) return { allowed: false, notFound: true }
   if (project.is_personal) return { allowed: false, isPersonal: true }
-  if (req.user?.role === 'admin') return { allowed: true }
+  if (isAdminLike(req.user?.role)) return { allowed: true }
   if (req.user?.role === 'manager') {
     const memberRole = await getProjectMemberRole(projectId, req.user.id)
     if (memberRole === 'manager') return { allowed: true }
@@ -71,7 +71,7 @@ projectsRouter.get('/projects', requireAuth, async (req: AuthenticatedRequest, r
       return
     }
 
-    if (req.user.role === 'admin') {
+    if (isAdminLike(req.user.role)) {
       const projects = await getAllProjectsForAdmin()
       res.json({ projects })
       return
@@ -237,7 +237,7 @@ projectsRouter.post('/projects/:id/members', requireAuth, async (req: Authentica
     if (
       parseResult.data.role_in_project === 'manager' &&
       targetUser.role !== 'manager' &&
-      targetUser.role !== 'admin'
+      !isAdminLike(targetUser.role)
     ) {
       res.status(400).json({ error: 'Only users with global manager or admin role can be project managers' })
       return
@@ -293,7 +293,7 @@ projectsRouter.delete(
       const result = await removeProjectMember(
         req.params.id,
         userIdCheck.data,
-        req.user.role === 'admin'
+        isAdminLike(req.user.role)
       )
       if (!result.removed) {
         if (result.reason === 'last_manager') {
