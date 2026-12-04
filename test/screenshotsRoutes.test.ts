@@ -79,6 +79,9 @@ vi.mock('../src/services/screenshotsService.js', async (importOriginal) => {
       return viewerId === targetUserId
     }),
     logScreenshotAccess: vi.fn(async () => {}),
+    listAllScreenshotsForUser: vi.fn(async (userId: string) =>
+      Array.from(storedShots.values()).filter((s) => s.user_id === userId)
+    ),
     listScreenshots: vi.fn(async ({ userId }: { userId?: string }) => {
       const items = Array.from(storedShots.values()).filter(
         (s) => !userId || s.user_id === userId
@@ -197,17 +200,7 @@ vi.mock('../src/services/screenshotsService.js', async (importOriginal) => {
         }
       }
       return { deletedCount, failedCount: 0 }
-    }),
-    listScreenshots: vi.fn(async (filter: { userId?: string }) => {
-      const items = Array.from(storedShots.values()).filter(
-        (s) => !filter.userId || s.user_id === filter.userId
-      )
-      return {
-        items,
-        total: items.length
-      }
-    }),
-    logScreenshotAccess: vi.fn(async () => {})
+    })
   }
 })
 
@@ -387,5 +380,11 @@ describe('automatic screenshot routes workflow', () => {
     // Admin's own screenshot is untouched
     expect(storedShots.has('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa')).toBe(true)
     expect(storedShots.has(SHOT_ID)).toBe(false)
+
+    // Admin cannot delete-all for a super_admin user
+    const saDelRes = await request(app)
+      .delete(`/api/screenshots?user_id=${SUPER_ADMIN_ID}&all=true`)
+      .set('Authorization', `Bearer ${adminToken}`)
+    expect(saDelRes.status).toBe(403)
   })
 })

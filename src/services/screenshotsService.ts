@@ -512,6 +512,21 @@ export async function getScreenshotRequestById(
   return res.rows[0] ?? null
 }
 
+export async function expireScreenshotRequestById(
+  id: string
+): Promise<ScreenshotRequestRecord | null> {
+  const pool = getPool()!
+  const res = await pool.query<ScreenshotRequestRecord>(
+    `UPDATE screenshot_requests
+     SET status = 'expired'
+     WHERE id = $1 AND status = 'pending'
+     RETURNING ${REQUEST_SELECT_COLS}`,
+    [id]
+  )
+  if (res.rows[0]) return res.rows[0]
+  return getScreenshotRequestById(id)
+}
+
 export function buildScreenshotDownloadFilename(
   userEmailOrName: string | null | undefined,
   capturedAt: Date,

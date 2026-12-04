@@ -18,6 +18,8 @@ import {
   canViewScreenshot,
   createOrReuseScreenshotRequest,
   deleteScreenshotRow,
+  deleteUserScreenshots,
+  expireScreenshotRequestById,
   getPendingScreenshotRequestsForUser,
   getScreenshotById,
   getScreenshotRequestById,
@@ -281,6 +283,56 @@ screenshotsRouter.get(
         err instanceof Error ? err.message : String(err)
       )
       res.status(500).json({ error: 'Failed to retrieve screenshot request' })
+    }
+  }
+)
+
+screenshotsRouter.post(
+  '/screenshots/requests/:id/expire',
+  requireAuth,
+  requireRole('admin', 'manager'),
+  async (req: AuthenticatedRequest, res: Response): Promise<void> => {
+    if (isUsingMemoryFallback()) {
+      res.status(503).json({ error: 'Screenshots require PostgreSQL' })
+      return
+    }
+    if (!req.user) {
+      res.status(401).json({ error: 'User authentication required' })
+      return
+    }
+
+    const idResult = UuidSchema.safeParse(req.params.id)
+    if (!idResult.success) {
+      res.status(400).json({ error: 'Invalid request ID' })
+      return
+    }
+
+    try {
+      const existing = await getScreenshotRequestById(idResult.data)
+      if (!existing) {
+        res.status(404).json({ error: 'Screenshot request not found' })
+        return
+      }
+
+      const allowed = await canViewScreenshot(
+        req.user.id,
+        req.user.role,
+        existing.user_id,
+        req.user.scope_mode
+      )
+      if (!allowed) {
+        res.status(403).json({ error: 'Forbidden' })
+        return
+      }
+
+      const expired = await expireScreenshotRequestById(idResult.data)
+      res.json({ request: expired })
+    } catch (err) {
+      console.error(
+        '[screenshotsRoutes] POST /screenshots/requests/:id/expire error:',
+        err instanceof Error ? err.message : String(err)
+      )
+      res.status(500).json({ error: 'Failed to expire screenshot request' })
     }
   }
 )
@@ -764,11 +816,39 @@ screenshotsRouter.delete(
       }
     }
 
+    const rawAll = typeof req.query.all === 'string' ? req.query.all.trim() : undefined
     const rawIds = typeof req.query.ids === 'string' ? req.query.ids.trim() : undefined
     const rawOldest = typeof req.query.oldest === 'string' ? req.query.oldest.trim() : undefined
 
+    if (rawAll === 'true') {
+      if (rawIds || rawOldest) {
+        res.status(400).json({ error: 'Provide only one of all=true, ids, or oldest' })
+        return
+      }
+      try {
+        const existingShots = await listAllScreenshotsForUser(targetUserId)
+        for (const shot of existingShots) {
+          await logScreenshotAccess(shot.id, req.user.id, 'delete')
+        }
+        const result = await deleteUserScreenshots(targetUserId)
+        res.json({
+          success: true,
+          deleted_count: result.deletedCount,
+          failed_count: (result as { deletedCount: number; failedCount?: number }).failedCount ?? 0
+        })
+        return
+      } catch (err) {
+        console.error(
+          '[screenshotsRoutes] DELETE /screenshots?all=true error:',
+          err instanceof Error ? err.message : String(err)
+        )
+        res.status(500).json({ error: 'Failed to delete all screenshots' })
+        return
+      }
+    }
+
     if ((rawIds && rawOldest) || (!rawIds && !rawOldest)) {
-      res.status(400).json({ error: 'Provide either ids or oldest query parameter' })
+      res.status(400).json({ error: 'Provide either ids, oldest, or all=true query parameter' })
       return
     }
 
