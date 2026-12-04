@@ -181,19 +181,6 @@ screenshotsRouter.post(
         return
       }
 
-      const settings = await getUserScreenshotSettings(targetUserId)
-      if (!settings.enabled) {
-        res.status(403).json({ error: 'disabled', message: 'Screenshots are disabled for this user' })
-        return
-      }
-      if (!settings.consent_accepted) {
-        res.status(403).json({
-          error: 'consent_required',
-          message: 'Screenshot consent is required for the current version'
-        })
-        return
-      }
-
       const { request, created } = await createOrReuseScreenshotRequest({
         userId: targetUserId,
         requestedBy: req.user.id
@@ -387,21 +374,7 @@ screenshotsRouter.post(
     const screenshotId = idResult.data
 
     try {
-      // 1. Settings & consent check
-      const settings = await getUserScreenshotSettings(req.user.id)
-      if (!settings.enabled) {
-        res.status(403).json({ error: 'disabled', message: 'Screenshots are disabled for this user' })
-        return
-      }
-      if (!settings.consent_accepted) {
-        res.status(403).json({
-          error: 'consent_required',
-          message: 'Screenshot consent is required for the current version'
-        })
-        return
-      }
-
-      // 2. Idempotency check before touching storage
+      // 1. Idempotency check before touching storage
       const existing = await getScreenshotById(screenshotId)
       if (existing) {
         if (existing.user_id !== req.user.id) {
