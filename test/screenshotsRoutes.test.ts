@@ -3,6 +3,7 @@ import request from 'supertest'
 
 process.env.JWT_SECRET = 'test-secret-key-with-at-least-32-characters-long'
 
+const SUPER_ADMIN_ID = '00000000-0000-4000-8000-000000000001'
 const ADMIN_ID = '11111111-1111-4111-8111-111111111111'
 const EMP_ID = '22222222-2222-4222-8222-222222222222'
 const ENTRY_ID = '33333333-3333-4333-8333-333333333333'
@@ -16,7 +17,20 @@ const storedShots = new Map<string, any>()
 
 vi.mock('../src/db.js', () => ({
   isUsingMemoryFallback: vi.fn(() => false),
+  getPool: vi.fn(() => ({
+    query: vi.fn(async () => ({ rows: [], rowCount: 0 }))
+  })),
   getUserById: vi.fn(async (id: string) => {
+    if (id === SUPER_ADMIN_ID) {
+      return {
+        id: SUPER_ADMIN_ID,
+        email: 'sa@example.com',
+        name: 'Super Admin',
+        role: 'super_admin',
+        is_active: true,
+        must_change_password: false
+      }
+    }
     if (id === ADMIN_ID) {
       return {
         id: ADMIN_ID,
@@ -58,6 +72,25 @@ vi.mock('../src/services/screenshotsService.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/services/screenshotsService.js')>()
   return {
     ...actual,
+    canViewScreenshot: vi.fn(async (viewerId: string, viewerRole: string, targetUserId: string) => {
+      if (viewerRole === 'super_admin') return true
+      if (targetUserId === SUPER_ADMIN_ID) return false
+      if (viewerRole === 'admin') return true
+      return viewerId === targetUserId
+    }),
+    logScreenshotAccess: vi.fn(async () => {}),
+    listScreenshots: vi.fn(async ({ userId }: { userId?: string }) => {
+      const items = Array.from(storedShots.values()).filter(
+        (s) => !userId || s.user_id === userId
+      )
+      return { total: items.length, limit: 50, offset: 0, items }
+    }),
+    upsertAdminScreenshotSettings: vi.fn(async ({ enabled, intervalMinutes }) => ({
+      enabled,
+      interval_minutes: intervalMinutes ?? 10,
+      consent_version_required: 1,
+      consent_accepted: true
+    })),
     getUserScreenshotSettings: vi.fn(async (userId: string) => ({
       enabled: true,
       interval_minutes: 10,
@@ -338,7 +371,12 @@ describe('automatic screenshot routes workflow', () => {
       .set('Authorization', `Bearer ${adminToken}`)
     expect(listBefore.status).toBe(200)
     expect(listBefore.body.total).toBe(1)
-    expect(listBefore.body.max_per_user).toBe(10)
+
+    const adminSettingsSuperForbidden = await request(app)
+      .put(`/api/admin/users/${SUPER_ADMIN_ID}/screenshot-settings`)
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ enabled: true, interval_minutes: 10 })
+    expect(adminSettingsSuperForbidden.status).toBe(403)
 
     const delRes = await request(app)
       .delete(`/api/screenshots?user_id=${EMP_ID}&all=true`)

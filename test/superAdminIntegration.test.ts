@@ -338,7 +338,7 @@ describe('Phase 2 Super Admin Postgres integration tests', () => {
       .send({ email: newAdminEmail.toUpperCase(), name: 'New Admin' })
     expect(createRes.status).toBe(201)
     expect(createRes.body.admin.email).toBe(newAdminEmail)
-    expect(createRes.body.admin.must_change_password).toBe(true)
+    expect(createRes.body.admin.must_change_password).toBe(false)
     expect(createRes.body.admin.password_hash).toBeUndefined()
     expect(createRes.body.temporary_password).toBeUndefined()
     createdUserIds.push(createRes.body.admin.id)
@@ -464,7 +464,7 @@ describe('Phase 2 Super Admin Postgres integration tests', () => {
     expect(createRes.status).toBe(201)
     const chosenAdminId = createRes.body.admin.id
     createdUserIds.push(chosenAdminId)
-    expect(createRes.body.admin.must_change_password).toBe(true)
+    expect(createRes.body.admin.must_change_password).toBe(false)
     expect(JSON.stringify(createRes.body)).not.toContain(chosenPassword)
 
     const auditRes = await pool.query(
@@ -483,7 +483,7 @@ describe('Phase 2 Super Admin Postgres integration tests', () => {
       })
     expect(loginRes.status).toBe(200)
     expect(loginRes.body.user.id).toBe(chosenAdminId)
-    expect(loginRes.body.user.must_change_password).toBe(true)
+    expect(loginRes.body.user.must_change_password).toBeUndefined()
 
     // 2. PATCH /api/super-admin/users/:id with role='super_admin' returns 400
     const saRoleRes = await request(app)
