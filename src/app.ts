@@ -12,7 +12,7 @@ import { screenshotsRouter } from './routes/screenshotsRoutes.js'
 import { reportsRouter } from './routes/reportsRoutes.js'
 import { adminsRouter } from './routes/adminsRoutes.js'
 import { superAdminRouter } from './routes/superAdminRoutes.js'
-import { isSuperAdminEnabled } from './config.js'
+import { getTrustProxySetting, isSuperAdminEnabled } from './config.js'
 import { isUsingMemoryFallback } from './db.js'
 import {
   globalErrorHandler,
@@ -22,6 +22,7 @@ import {
 
 export function createApp(): Express {
   const app = express()
+  app.set('trust proxy', getTrustProxySetting())
 
   app.use(requestLogger)
   app.use(cors())

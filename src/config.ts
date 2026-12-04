@@ -13,8 +13,29 @@ export function getJwtSecret(): string {
   return secret
 }
 
+export function getTrustProxySetting(): boolean | number {
+  const raw = process.env.TRUST_PROXY?.trim()
+  if (!raw) return false
+  if (raw.toLowerCase() === 'false') return false
+  if (raw.toLowerCase() === 'true') {
+    throw new Error(
+      '[server:config] Invalid TRUST_PROXY="true". Set TRUST_PROXY to "false" or a non-negative integer hop count (0, 1, 2...).'
+    )
+  }
+  if (/^\d+$/.test(raw)) {
+    const hops = parseInt(raw, 10)
+    if (Number.isSafeInteger(hops) && hops >= 0 && hops <= 20) {
+      return hops === 0 ? false : hops
+    }
+  }
+  throw new Error(
+    `[server:config] Invalid TRUST_PROXY="${raw}". Expected "false" or an integer hop count between 0 and 20.`
+  )
+}
+
 export function validateAuthConfig(): void {
   getJwtSecret()
+  getTrustProxySetting()
 }
 
 export function getAccessTokenTtl(): string {

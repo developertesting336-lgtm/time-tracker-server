@@ -4,7 +4,7 @@
 import dotenv from 'dotenv'
 import { createApp } from './app.js'
 import { initDb } from './db.js'
-import { validateAuthConfig } from './config.js'
+import { getTrustProxySetting, validateAuthConfig } from './config.js'
 import { logError, logInfo } from './utils/logger.js'
 
 dotenv.config()
@@ -22,6 +22,8 @@ process.on('uncaughtException', (err) => {
 
 async function startServer(): Promise<void> {
   validateAuthConfig()
+  const trustProxy = getTrustProxySetting()
+  logInfo('server', `Configured Express trust proxy = ${String(trustProxy)}`)
   await initDb()
 
   const app = createApp()
