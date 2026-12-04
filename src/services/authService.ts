@@ -26,12 +26,30 @@ export async function hashPassword(plain: string): Promise<string> {
   return argon2.hash(plain)
 }
 
-export async function verifyPassword(hash: string, plain: string): Promise<boolean> {
+export async function verifyPassword(
+  hash: string | null | undefined,
+  plain: string
+): Promise<boolean> {
+  if (!hash || typeof hash !== 'string' || !plain) {
+    return false
+  }
   try {
     return await argon2.verify(hash, plain)
   } catch {
     return false
   }
+}
+
+export async function verifyUserOrDefaultPassword(
+  user: { password_hash: string | null; uses_default_password?: boolean },
+  plain: string,
+  getDefaultHash: () => Promise<string | null>
+): Promise<boolean> {
+  if (user.uses_default_password) {
+    const defaultHash = await getDefaultHash()
+    return verifyPassword(defaultHash, plain)
+  }
+  return verifyPassword(user.password_hash, plain)
 }
 
 export async function equalizeUnknownUserTiming(plain: string): Promise<void> {

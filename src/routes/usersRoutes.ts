@@ -1,7 +1,9 @@
 // server/src/routes/usersRoutes.ts
 // Admin-only user management and device revocation routes.
 
-import { Router, Response } from 'express'
+import { Router, Request, Response } from 'express'
+import rateLimit, { ipKeyGenerator } from 'express-rate-limit'
+import { z } from 'zod'
 import {
   CreateUserSchema,
   ResetPasswordSchema,
@@ -10,23 +12,49 @@ import {
 } from '../types.js'
 import {
   createUser,
+  getDefaultPasswordHash,
+  getDefaultPasswordStatus,
   getUserById,
   isUsingMemoryFallback,
   listUsers,
   resetUserPassword,
   revokeDevice,
+  setDefaultPasswordSetting,
   updateUser
 } from '../db.js'
-import { hashPassword } from '../services/authService.js'
-import { AuthenticatedRequest, requireAuth, requireRole } from '../middleware/auth.js'
+import { hashPassword, verifyUserOrDefaultPassword } from '../services/authService.js'
+import { AuthenticatedRequest, requireAuth, requireExactRole, requireRole } from '../middleware/auth.js'
 
 export const usersRouter = Router()
 
 usersRouter.use(requireAuth, requireRole('admin'))
 
+const defaultPasswordLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 15,
+  standardHeaders: true,
+  legacyHeaders: false,
+  keyGenerator: (req: Request): string => {
+    const authReq = req as AuthenticatedRequest
+    return `${ipKeyGenerator(req.ip || '127.0.0.1')}:${authReq.user?.id || 'anon'}`
+  },
+  message: { error: 'Too many requests, please try again later' }
+})
+
+const SetDefaultPasswordSchema = z.object({
+  currentPassword: z.string().min(1, 'Current password is required'),
+  newPassword: z.string().min(12, 'Default password must be at least 12 characters').max(128),
+  signOutUsers: z.boolean().optional().default(false)
+})
+
 usersRouter.post('/users', async (req: AuthenticatedRequest, res: Response): Promise<void> => {
   if (isUsingMemoryFallback()) {
     res.status(503).json({ error: 'User management requires PostgreSQL' })
+    return
+  }
+
+  if (req.body?.role === 'super_admin' && req.user!.role !== 'super_admin') {
+    res.status(403).json({ error: 'Forbidden: cannot create super_admin accounts' })
     return
   }
 
@@ -37,13 +65,32 @@ usersRouter.post('/users', async (req: AuthenticatedRequest, res: Response): Pro
   }
 
   try {
-    const passwordHash = await hashPassword(parseResult.data.temporary_password)
+    const rawPassword =
+      typeof parseResult.data.temporary_password === 'string'
+        ? parseResult.data.temporary_password
+        : ''
+    const hasCustomPassword = rawPassword.length > 0
+
+    if (!hasCustomPassword) {
+      if (parseResult.data.role !== 'employee') {
+        res.status(400).json({ error: 'Admins and managers must have a personal password' })
+        return
+      }
+      const defaultHash = await getDefaultPasswordHash()
+      if (!defaultHash) {
+        res.status(400).json({ error: "The default password isn't set. Ask the Super Admin to set it." })
+        return
+      }
+    }
+
+    const passwordHash = hasCustomPassword ? await hashPassword(rawPassword) : null
     const user = await createUser({
       email: parseResult.data.email,
       name: parseResult.data.name,
       passwordHash,
+      usesDefaultPassword: !hasCustomPassword,
       role: parseResult.data.role,
-      mustChangePassword: true
+      mustChangePassword: false
     })
     res.status(201).json({ user })
   } catch (err: any) {
@@ -56,14 +103,14 @@ usersRouter.post('/users', async (req: AuthenticatedRequest, res: Response): Pro
   }
 })
 
-usersRouter.get('/users', async (_req: AuthenticatedRequest, res: Response): Promise<void> => {
+usersRouter.get('/users', async (req: AuthenticatedRequest, res: Response): Promise<void> => {
   if (isUsingMemoryFallback()) {
     res.status(503).json({ error: 'User management requires PostgreSQL' })
     return
   }
 
   try {
-    const users = await listUsers()
+    const users = await listUsers({ excludeSuperAdmin: req.user!.role !== 'super_admin' })
     res.json({ users })
   } catch (err) {
     console.error('[usersRoutes] List users error:', err instanceof Error ? err.message : String(err))
@@ -80,6 +127,11 @@ usersRouter.patch('/users/:id', async (req: AuthenticatedRequest, res: Response)
   const idResult = UuidSchema.safeParse(req.params.id)
   if (!idResult.success) {
     res.status(400).json({ error: 'Invalid user ID' })
+    return
+  }
+
+  if (req.body?.role === 'super_admin') {
+    res.status(403).json({ error: 'Cannot promote a user to super_admin' })
     return
   }
 
@@ -109,6 +161,15 @@ usersRouter.patch('/users/:id', async (req: AuthenticatedRequest, res: Response)
     }
     if (existingTarget.role === 'super_admin') {
       res.status(403).json({ error: 'Cannot modify a super_admin account' })
+      return
+    }
+    if (
+      (parseResult.data.role === 'admin' || parseResult.data.role === 'manager') &&
+      existingTarget.uses_default_password
+    ) {
+      res.status(400).json({
+        error: 'Cannot promote a default-password user without setting a personal password'
+      })
       return
     }
 
@@ -158,8 +219,27 @@ usersRouter.post(
         return
       }
 
-      const passwordHash = await hashPassword(parseResult.data.temporary_password)
-      const ok = await resetUserPassword(idResult.data, passwordHash)
+      if (parseResult.data.use_default_password === true) {
+        if (existingTarget.role !== 'employee') {
+          res.status(400).json({ error: 'Only employee accounts can use the default password' })
+          return
+        }
+        const defaultHash = await getDefaultPasswordHash()
+        if (!defaultHash) {
+          res.status(400).json({ error: "The default password isn't set. Ask the Super Admin to set it." })
+          return
+        }
+        const ok = await resetUserPassword(idResult.data, null, true)
+        if (!ok) {
+          res.status(404).json({ error: 'User not found' })
+          return
+        }
+        res.json({ success: true })
+        return
+      }
+
+      const passwordHash = await hashPassword(parseResult.data.temporary_password!)
+      const ok = await resetUserPassword(idResult.data, passwordHash, false)
       if (!ok) {
         res.status(404).json({ error: 'User not found' })
         return
@@ -171,6 +251,77 @@ usersRouter.post(
         err instanceof Error ? err.message : String(err)
       )
       res.status(500).json({ error: 'Failed to reset password' })
+    }
+  }
+)
+
+usersRouter.get(
+  '/admin/default-password/status',
+  requireExactRole('super_admin'),
+  defaultPasswordLimiter,
+  async (_req: AuthenticatedRequest, res: Response): Promise<void> => {
+    if (isUsingMemoryFallback()) {
+      res.status(503).json({ error: 'Default password requires PostgreSQL' })
+      return
+    }
+    try {
+      const status = await getDefaultPasswordStatus()
+      res.json(status)
+    } catch (err) {
+      console.error(
+        '[usersRoutes] Default password status error:',
+        err instanceof Error ? err.message : String(err)
+      )
+      res.status(500).json({ error: 'Failed to load default password status' })
+    }
+  }
+)
+
+usersRouter.put(
+  '/admin/default-password',
+  requireExactRole('super_admin'),
+  defaultPasswordLimiter,
+  async (req: AuthenticatedRequest, res: Response): Promise<void> => {
+    if (isUsingMemoryFallback()) {
+      res.status(503).json({ error: 'Default password requires PostgreSQL' })
+      return
+    }
+    const parsed = SetDefaultPasswordSchema.safeParse(req.body)
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid default password payload', details: parsed.error.format() })
+      return
+    }
+
+    try {
+      const caller = await getUserById(req.user!.id)
+      if (!caller || !caller.is_active) {
+        res.status(401).json({ error: 'User authentication required' })
+        return
+      }
+
+      const ok = await verifyUserOrDefaultPassword(
+        caller,
+        parsed.data.currentPassword,
+        getDefaultPasswordHash
+      )
+      if (!ok) {
+        res.status(401).json({ error: 'Current password is incorrect' })
+        return
+      }
+
+      const passwordHash = await hashPassword(parsed.data.newPassword)
+      const result = await setDefaultPasswordSetting({
+        actorId: caller.id,
+        passwordHash,
+        signOutUsers: parsed.data.signOutUsers
+      })
+      res.json(result)
+    } catch (err) {
+      console.error(
+        '[usersRoutes] Update default password error:',
+        err instanceof Error ? err.message : String(err)
+      )
+      res.status(500).json({ error: 'Failed to update default password' })
     }
   }
 )

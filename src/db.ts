@@ -198,7 +198,7 @@ export async function getUserByEmail(email: string): Promise<UserRecord | null> 
     return null
   }
   const res = await pool.query<UserRecord>(
-    `SELECT id, email, name, password_hash, role, is_active, must_change_password,
+    `SELECT id, email, name, password_hash, uses_default_password, role, is_active, must_change_password,
             failed_login_count, locked_until, status, blocked_at, blocked_by, admin_id, scope_mode,
             created_at, updated_at
      FROM users WHERE lower(email) = lower($1) LIMIT 1`,
@@ -212,7 +212,7 @@ export async function getUserById(userId: string): Promise<UserRecord | null> {
     return memUsers.get(userId) || null
   }
   const res = await pool.query<UserRecord>(
-    `SELECT id, email, name, password_hash, role, is_active, must_change_password,
+    `SELECT id, email, name, password_hash, uses_default_password, role, is_active, must_change_password,
             failed_login_count, locked_until, status, blocked_at, blocked_by, admin_id, scope_mode,
             created_at, updated_at
      FROM users WHERE id = $1 LIMIT 1`,
@@ -355,7 +355,7 @@ export async function updateUserPasswordAndRevokeOtherTokens(
     await client.query('BEGIN')
     await client.query(
       `UPDATE users
-       SET password_hash = $1, must_change_password = false, updated_at = NOW()
+       SET password_hash = $1, uses_default_password = false, must_change_password = false, updated_at = NOW()
        WHERE id = $2`,
       [newPasswordHash, userId]
     )
@@ -698,7 +698,7 @@ export async function upsertTimeEntries(
  */
 export async function getAllEntries(
   limit = 100,
-  scope?: { userId?: string; deviceId?: string },
+  scope?: { userId?: string; deviceId?: string; excludeSuperAdmin?: boolean },
   options?: { includeInputBuckets?: boolean }
 ): Promise<any[]> {
   const includeInputBuckets = Boolean(options?.includeInputBuckets)
@@ -745,6 +745,8 @@ export async function getAllEntries(
   } else if (scope?.deviceId) {
     params.push(scope.deviceId)
     whereClause = 'WHERE t.device_id = $2'
+  } else if (scope?.excludeSuperAdmin) {
+    whereClause = `WHERE EXISTS (SELECT 1 FROM users u_vis WHERE u_vis.id = t.user_id AND u_vis.role <> 'super_admin')`
   }
 
   const entriesRes = await pool.query(
@@ -865,13 +867,15 @@ export type PublicUserRecord = Omit<UserRecord, 'password_hash'>
 export async function createUser(input: {
   email: string
   name: string
-  passwordHash: string
+  passwordHash: string | null
+  usesDefaultPassword?: boolean
   role: 'super_admin' | 'admin' | 'manager' | 'employee'
   mustChangePassword?: boolean
   adminId?: string | null
   scopeMode?: 'all' | 'assigned'
 }): Promise<PublicUserRecord> {
   const normalizedEmail = input.email.trim().toLowerCase()
+  const usesDefault = Boolean(input.usesDefaultPassword)
   if (useMemoryFallback || !pool) {
     const now = new Date()
     const created: UserRecord = {
@@ -879,6 +883,7 @@ export async function createUser(input: {
       email: normalizedEmail,
       name: input.name.trim(),
       password_hash: input.passwordHash,
+      uses_default_password: usesDefault,
       role: input.role,
       is_active: true,
       must_change_password: input.mustChangePassword ?? false,
@@ -900,14 +905,15 @@ export async function createUser(input: {
   try {
     await client.query('BEGIN')
     const res = await client.query<PublicUserRecord>(
-      `INSERT INTO users (email, name, password_hash, role, must_change_password, admin_id, scope_mode)
-       VALUES ($1, $2, $3, $4, $5, $6, $7)
-       RETURNING id, email, name, role, is_active, must_change_password, failed_login_count, locked_until,
+      `INSERT INTO users (email, name, password_hash, uses_default_password, role, must_change_password, admin_id, scope_mode)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+       RETURNING id, email, name, role, is_active, must_change_password, uses_default_password, failed_login_count, locked_until,
                  status, blocked_at, blocked_by, admin_id, scope_mode, created_at, updated_at`,
       [
         normalizedEmail,
         input.name.trim(),
         input.passwordHash,
+        usesDefault,
         input.role,
         input.mustChangePassword ?? false,
         input.adminId ?? null,
@@ -935,16 +941,18 @@ export async function createUser(input: {
   }
 }
 
-export async function listUsers(): Promise<PublicUserRecord[]> {
+export async function listUsers(options?: { excludeSuperAdmin?: boolean }): Promise<PublicUserRecord[]> {
   if (useMemoryFallback || !pool) {
     return Array.from(memUsers.values())
+      .filter((u) => !options?.excludeSuperAdmin || u.role !== 'super_admin')
       .sort((a, b) => b.created_at.getTime() - a.created_at.getTime())
       .map(({ password_hash: _ph, ...pub }) => pub)
   }
+  const whereSql = options?.excludeSuperAdmin ? `WHERE role <> 'super_admin'` : ''
   const res = await pool.query<PublicUserRecord>(
-    `SELECT id, email, name, role, is_active, must_change_password, failed_login_count, locked_until,
+    `SELECT id, email, name, role, is_active, must_change_password, uses_default_password, failed_login_count, locked_until,
             status, blocked_at, blocked_by, admin_id, scope_mode, created_at, updated_at
-     FROM users ORDER BY created_at DESC`
+     FROM users ${whereSql} ORDER BY created_at DESC`
   )
   return res.rows
 }
@@ -1001,7 +1009,11 @@ export async function updateUser(
   }
 }
 
-export async function resetUserPassword(userId: string, newPasswordHash: string): Promise<boolean> {
+export async function resetUserPassword(
+  userId: string,
+  newPasswordHash: string | null,
+  useDefaultPassword: boolean = false
+): Promise<boolean> {
   if (!pool) throw new Error('PostgreSQL is required for user management')
   const client = await pool.connect()
   try {
@@ -1009,12 +1021,13 @@ export async function resetUserPassword(userId: string, newPasswordHash: string)
     const res = await client.query(
       `UPDATE users
        SET password_hash = $2,
-           must_change_password = true,
+           uses_default_password = $3,
+           must_change_password = false,
            failed_login_count = 0,
            locked_until = NULL,
            updated_at = NOW()
        WHERE id = $1`,
-      [userId, newPasswordHash]
+      [userId, useDefaultPassword ? null : newPasswordHash, useDefaultPassword]
     )
     if (res.rowCount === 0) {
       await client.query('ROLLBACK')
@@ -1026,6 +1039,80 @@ export async function resetUserPassword(userId: string, newPasswordHash: string)
     )
     await client.query('COMMIT')
     return true
+  } catch (err) {
+    try {
+      await client.query('ROLLBACK')
+    } catch {
+      // ignore
+    }
+    throw err
+  } finally {
+    client.release()
+  }
+}
+
+export async function getDefaultPasswordHash(): Promise<string | null> {
+  if (!pool) return null
+  const res = await pool.query<{ value: string }>(
+    `SELECT value FROM system_settings WHERE key = 'default_password_hash' LIMIT 1`
+  )
+  return res.rows[0]?.value ?? null
+}
+
+export async function getDefaultPasswordStatus(): Promise<{ isSet: boolean; updatedAt: string | null }> {
+  if (!pool) return { isSet: false, updatedAt: null }
+  const res = await pool.query<{ updated_at: Date }>(
+    `SELECT updated_at FROM system_settings WHERE key = 'default_password_hash' LIMIT 1`
+  )
+  if ((res.rowCount ?? 0) === 0) {
+    return { isSet: false, updatedAt: null }
+  }
+  return {
+    isSet: true,
+    updatedAt: res.rows[0].updated_at ? new Date(res.rows[0].updated_at).toISOString() : null
+  }
+}
+
+export async function setDefaultPasswordSetting(input: {
+  actorId: string
+  passwordHash: string
+  signOutUsers: boolean
+}): Promise<{ isSet: true; updatedAt: string }> {
+  if (!pool) throw new Error('PostgreSQL is required for default password settings')
+  const client = await pool.connect()
+  try {
+    await client.query('BEGIN')
+    const res = await client.query<{ updated_at: Date }>(
+      `INSERT INTO system_settings (key, value, updated_by, updated_at)
+       VALUES ('default_password_hash', $1, $2, NOW())
+       ON CONFLICT (key) DO UPDATE
+       SET value = EXCLUDED.value,
+           updated_by = EXCLUDED.updated_by,
+           updated_at = NOW()
+       RETURNING updated_at`,
+      [input.passwordHash, input.actorId]
+    )
+
+    if (input.signOutUsers) {
+      await client.query(
+        `UPDATE refresh_tokens
+         SET revoked_at = COALESCE(revoked_at, NOW())
+         WHERE revoked_at IS NULL
+           AND user_id IN (SELECT id FROM users WHERE uses_default_password = true)`
+      )
+    }
+
+    await client.query(
+      `INSERT INTO audit_logs (actor_id, action, target_type, target_id, metadata)
+       VALUES ($1, 'default_password.update', 'system_settings', 'default_password_hash', $2::jsonb)`,
+      [input.actorId, JSON.stringify({ sign_out_users: input.signOutUsers })]
+    )
+
+    await client.query('COMMIT')
+    return {
+      isSet: true,
+      updatedAt: new Date(res.rows[0].updated_at).toISOString()
+    }
   } catch (err) {
     try {
       await client.query('ROLLBACK')

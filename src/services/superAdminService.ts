@@ -6,7 +6,7 @@ import crypto from 'crypto'
 import pg from 'pg'
 import { getPool } from '../db.js'
 import { getScreenshotSignedUrlTtlSeconds } from '../config.js'
-import { hashPassword } from './authService.js'
+import { hashPassword, verifyPassword } from './authService.js'
 import { recordAuditLog } from './auditService.js'
 import { AdminPermissionsView, DEFAULT_ADMIN_PERMISSIONS, escapeLikePattern } from './scopeService.js'
 import { getScreenshotStorage } from './screenshotStorage.js'
@@ -32,6 +32,7 @@ export interface SuperAdminUserView {
   role: UserRole
   is_active: boolean
   must_change_password: boolean
+  uses_default_password?: boolean
   status: UserStatus
   blocked_at: Date | null
   blocked_by: string | null
@@ -55,7 +56,7 @@ export interface AdminWithDetails extends SuperAdminUserView {
 }
 
 const USER_PUBLIC_COLUMNS = `
-  id, email, name, role, is_active, must_change_password,
+  id, email, name, role, is_active, must_change_password, uses_default_password,
   status, blocked_at, blocked_by, cascade_blocked_by, admin_id, scope_mode,
   created_at, updated_at
 `
@@ -261,7 +262,7 @@ export async function listPlatformUsers(filter: {
   const [countRes, rowsRes] = await Promise.all([
     pool.query<{ total: number }>(`SELECT COUNT(*)::int AS total FROM users u ${whereSql}`, params),
     pool.query<SuperAdminUserView>(
-      `SELECT u.id, u.email, u.name, u.role, u.is_active, u.must_change_password,
+      `SELECT u.id, u.email, u.name, u.role, u.is_active, u.must_change_password, u.uses_default_password,
               u.status, u.blocked_at, u.blocked_by, u.cascade_blocked_by, u.admin_id,
               adm.name AS admin_name, adm.email AS admin_email,
               u.scope_mode, u.created_at, u.updated_at
@@ -356,6 +357,7 @@ export async function updatePlatformUser(
     role?: 'admin' | 'manager' | 'employee'
     is_active?: boolean
     admin_id?: string | null
+    password?: string
   }
 ): Promise<SuperAdminUserView> {
   const pool = getPool()!
@@ -364,6 +366,19 @@ export async function updatePlatformUser(
     await client.query('BEGIN')
     const target = await lockTargetUser(client, targetUserId)
     await assertNotSelfOrSuperAdminTarget(client, actorId, target, 'modify')
+
+    const nextRole = updates.role ?? target.role
+    if (
+      (nextRole === 'admin' || nextRole === 'manager') &&
+      target.uses_default_password &&
+      !updates.password
+    ) {
+      throw new SuperAdminServiceError(
+        400,
+        'A personal password is required when promoting a default-password user to admin or manager'
+      )
+    }
+    const newPersonalHash = updates.password ? await hashPassword(updates.password) : null
 
     if (updates.role !== undefined && target.role === 'admin' && updates.role !== 'admin') {
       const assignedRes = await client.query<{ cnt: number }>(
@@ -410,6 +425,8 @@ export async function updatePlatformUser(
            is_active = COALESCE($4, is_active),
            admin_id = $5,
            cascade_blocked_by = CASE WHEN $6 THEN NULL ELSE cascade_blocked_by END,
+           password_hash = COALESCE($7, password_hash),
+           uses_default_password = CASE WHEN $7 IS NOT NULL THEN false ELSE uses_default_password END,
            updated_at = NOW()
        WHERE id = $1
        RETURNING ${USER_PUBLIC_COLUMNS}`,
@@ -419,7 +436,8 @@ export async function updatePlatformUser(
         updates.role ?? null,
         updates.is_active ?? null,
         nextAdminId,
-        adminChanged
+        adminChanged,
+        newPersonalHash
       ]
     )
 
@@ -429,7 +447,9 @@ export async function updatePlatformUser(
       targetType: 'user',
       targetId: targetUserId,
       metadata: {
-        updated_fields: Object.keys(updates).filter((k) => (updates as Record<string, unknown>)[k] !== undefined)
+        updated_fields: Object.keys(updates).filter(
+          (k) => k !== 'password' && (updates as Record<string, unknown>)[k] !== undefined
+        )
       },
       client
     })
@@ -722,8 +742,8 @@ export async function createAdminAccount(
     }
 
     const res = await client.query<SuperAdminUserView>(
-      `INSERT INTO users (email, name, password_hash, role, must_change_password, scope_mode)
-       VALUES ($1, $2, $3, 'admin', true, 'all')
+      `INSERT INTO users (email, name, password_hash, uses_default_password, role, must_change_password, scope_mode)
+       VALUES ($1, $2, $3, false, 'admin', false, 'all')
        RETURNING ${USER_PUBLIC_COLUMNS}`,
       [normalizedEmail, input.name.trim(), passwordHash]
     )
@@ -1094,4 +1114,178 @@ export async function getSuperAdminScreenshotSignedUrl(
   const url = await getScreenshotStorage().createSignedUrl(row.storage_path, ttl)
   await logScreenshotAccess(row.id, actorId, 'url')
   return { url, expires_in_seconds: ttl }
+}
+
+export async function updateSuperAdminOwnProfile(
+  actorId: string,
+  input: { name?: string; email?: string; currentPassword?: string }
+): Promise<SuperAdminUserView> {
+  const pool = getPool()!
+  const nextName = input.name !== undefined ? input.name.trim() : undefined
+  const nextEmail = input.email !== undefined ? input.email.trim().toLowerCase() : undefined
+
+  const client = await pool.connect()
+  try {
+    await client.query('BEGIN')
+    const currentRes = await client.query<
+      SuperAdminUserView & { password_hash: string }
+    >(
+      `SELECT ${USER_PUBLIC_COLUMNS}, password_hash
+       FROM users
+       WHERE id = $1
+       FOR UPDATE`,
+      [actorId]
+    )
+    const current = currentRes.rows[0]
+    if (!current || current.role !== 'super_admin') {
+      throw new SuperAdminServiceError(404, 'Super admin account not found')
+    }
+
+    const nameChanged = nextName !== undefined && nextName !== current.name
+    const emailChanged = nextEmail !== undefined && nextEmail !== current.email
+
+    if (!nameChanged && !emailChanged) {
+      await client.query('COMMIT')
+      const { password_hash: _ph, ...pub } = current
+      return pub
+    }
+
+    if (emailChanged) {
+      if (!input.currentPassword || input.currentPassword.length === 0) {
+        throw new SuperAdminServiceError(400, 'Current password is required to change email')
+      }
+      const passwordOk = await verifyPassword(current.password_hash, input.currentPassword)
+      if (!passwordOk) {
+        throw new SuperAdminServiceError(401, 'Current password is incorrect')
+      }
+
+      const dupRes = await client.query<{ id: string }>(
+        `SELECT id FROM users WHERE lower(email) = lower($1) AND id <> $2 LIMIT 1`,
+        [nextEmail, actorId]
+      )
+      if ((dupRes.rowCount ?? 0) > 0) {
+        throw new SuperAdminServiceError(409, 'A user with this email already exists')
+      }
+    }
+
+    const finalName = nameChanged ? nextName! : current.name
+    const finalEmail = emailChanged ? nextEmail! : current.email
+
+    const updatedRes = await client.query<SuperAdminUserView>(
+      `UPDATE users
+       SET name = $2,
+           email = $3,
+           updated_at = NOW()
+       WHERE id = $1
+       RETURNING ${USER_PUBLIC_COLUMNS}`,
+      [actorId, finalName, finalEmail]
+    )
+    const updated = updatedRes.rows[0]
+
+    await recordAuditLog({
+      actorId,
+      action: 'super_admin.profile_update',
+      targetType: 'user',
+      targetId: actorId,
+      metadata: {
+        old_name: current.name,
+        new_name: updated.name,
+        old_email: current.email,
+        new_email: updated.email
+      },
+      client
+    })
+
+    await client.query('COMMIT')
+    return updated
+  } catch (err: any) {
+    try {
+      await client.query('ROLLBACK')
+    } catch {
+      // ignore
+    }
+    if (err?.code === '23505') {
+      throw new SuperAdminServiceError(409, 'A user with this email already exists')
+    }
+    throw err
+  } finally {
+    client.release()
+  }
+}
+
+export async function changeSuperAdminOwnPassword(
+  actorId: string,
+  deviceId: string | undefined,
+  input: { currentPassword: string; newPassword: string }
+): Promise<{ success: true; reauth_required: boolean }> {
+  const pool = getPool()!
+  const client = await pool.connect()
+  try {
+    await client.query('BEGIN')
+    const userRes = await client.query<{ id: string; role: UserRole; password_hash: string }>(
+      `SELECT id, role, password_hash FROM users WHERE id = $1 FOR UPDATE`,
+      [actorId]
+    )
+    const user = userRes.rows[0]
+    if (!user || user.role !== 'super_admin') {
+      throw new SuperAdminServiceError(404, 'Super admin account not found')
+    }
+
+    const passwordOk = await verifyPassword(user.password_hash, input.currentPassword)
+    if (!passwordOk) {
+      throw new SuperAdminServiceError(401, 'Current password is incorrect')
+    }
+
+    const nextHash = await hashPassword(input.newPassword)
+    await client.query(
+      `UPDATE users
+       SET password_hash = $2,
+           must_change_password = false,
+           updated_at = NOW()
+       WHERE id = $1`,
+      [actorId, nextHash]
+    )
+
+    let reauthRequired = false
+    if (deviceId) {
+      await client.query(
+        `UPDATE refresh_tokens
+         SET revoked_at = COALESCE(revoked_at, NOW())
+         WHERE user_id = $1 AND (device_id IS NULL OR device_id <> $2)`,
+        [actorId, deviceId]
+      )
+    } else {
+      reauthRequired = true
+      await client.query(
+        `UPDATE refresh_tokens
+         SET revoked_at = COALESCE(revoked_at, NOW())
+         WHERE user_id = $1`,
+        [actorId]
+      )
+    }
+
+    await recordAuditLog({
+      actorId,
+      action: 'super_admin.password_change',
+      targetType: 'user',
+      targetId: actorId,
+      metadata: {
+        self: true,
+        reauth_required: reauthRequired
+      },
+      client
+    })
+
+    await client.query('COMMIT')
+    return { success: true, reauth_required: reauthRequired }
+  } catch (err) {
+    try {
+      await client.query('ROLLBACK')
+    } catch {
+      // ignore
+    }
+    throw err
+  } finally {
+    client.release()
+  }
 }

@@ -2,7 +2,8 @@
 // Super-admin-only routes for dashboard stats, platform-wide user management,
 // block/unblock, screenshot overview, and audit logs.
 
-import { Router, Response } from 'express'
+import { Router, Request, Response } from 'express'
+import rateLimit, { ipKeyGenerator } from 'express-rate-limit'
 import { z } from 'zod'
 import { getPool, isUsingMemoryFallback } from '../db.js'
 import { AuthenticatedRequest, requireAuth, requireExactRole } from '../middleware/auth.js'
@@ -10,19 +11,46 @@ import { listAuditLogs } from '../services/auditService.js'
 import { parseUtcDateRange } from '../services/reportsService.js'
 import {
   blockPlatformUser,
+  changeSuperAdminOwnPassword,
   getSuperAdminDashboardStats,
   getSuperAdminScreenshotSignedUrl,
   listPlatformUsers,
   listSuperAdminScreenshots,
   SuperAdminServiceError,
   unblockPlatformUser,
-  updatePlatformUser
+  updatePlatformUser,
+  updateSuperAdminOwnProfile
 } from '../services/superAdminService.js'
 import { UserRoleSchema, UuidSchema } from '../types.js'
 
 export const superAdminRouter = Router()
 
 superAdminRouter.use(requireAuth, requireExactRole('super_admin'))
+
+const selfPasswordRateLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 15,
+  standardHeaders: true,
+  legacyHeaders: false,
+  keyGenerator: (req: Request): string => {
+    const authReq = req as AuthenticatedRequest
+    return `${ipKeyGenerator(req.ip || '127.0.0.1')}:${authReq.user?.id || 'anon'}`
+  },
+  message: { error: 'Too many authentication attempts, please try again later' }
+})
+
+const UpdateSelfProfileSchema = z
+  .object({
+    name: z.string().trim().min(1, 'Name cannot be empty').max(120).optional(),
+    email: z.string().trim().email('Valid email is required').max(255).optional(),
+    currentPassword: z.string().min(1).optional()
+  })
+  .strip()
+
+const ChangeSelfPasswordSchema = z.object({
+  currentPassword: z.string().min(1, 'Current password is required'),
+  newPassword: z.string().min(12, 'New password must be at least 12 characters').max(128)
+})
 
 const ListUsersQuerySchema = z.object({
   search: z.string().trim().max(120).optional(),
@@ -47,7 +75,8 @@ const UpdatePlatformUserSchema = z
     name: z.string().trim().min(1, 'Name cannot be empty').max(120).optional(),
     role: z.enum(['admin', 'manager', 'employee']).optional(),
     is_active: z.boolean().optional(),
-    admin_id: UuidSchema.nullable().optional()
+    admin_id: UuidSchema.nullable().optional(),
+    password: z.string().min(12, 'Password must be at least 12 characters').max(128).optional()
   })
   .refine((data) => Object.keys(data).length > 0, {
     message: 'At least one field must be provided'
@@ -237,3 +266,41 @@ superAdminRouter.get('/audit-logs', async (req: AuthenticatedRequest, res: Respo
     handleServiceError(res, err, 'Failed to list audit logs')
   }
 })
+
+superAdminRouter.patch(
+  '/me',
+  selfPasswordRateLimiter,
+  async (req: AuthenticatedRequest, res: Response): Promise<void> => {
+    if (!requirePostgres(req, res)) return
+    const parsed = UpdateSelfProfileSchema.safeParse(req.body)
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid profile update payload', details: parsed.error.format() })
+      return
+    }
+    try {
+      const user = await updateSuperAdminOwnProfile(req.user!.id, parsed.data)
+      res.json({ user })
+    } catch (err) {
+      handleServiceError(res, err, 'Failed to update profile')
+    }
+  }
+)
+
+superAdminRouter.post(
+  '/me/password',
+  selfPasswordRateLimiter,
+  async (req: AuthenticatedRequest, res: Response): Promise<void> => {
+    if (!requirePostgres(req, res)) return
+    const parsed = ChangeSelfPasswordSchema.safeParse(req.body)
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid password change payload', details: parsed.error.format() })
+      return
+    }
+    try {
+      const result = await changeSuperAdminOwnPassword(req.user!.id, req.device?.id, parsed.data)
+      res.json(result)
+    } catch (err) {
+      handleServiceError(res, err, 'Failed to change password')
+    }
+  }
+)

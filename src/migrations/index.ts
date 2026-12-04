@@ -280,6 +280,37 @@ export const MIGRATIONS: Migration[] = [
       ALTER TABLE users ADD COLUMN IF NOT EXISTS cascade_blocked_by UUID REFERENCES users(id) ON DELETE SET NULL;
       CREATE INDEX IF NOT EXISTS idx_users_cascade_blocked_by ON users(cascade_blocked_by);
     `
+  },
+  {
+    version: 10,
+    name: 'default_password_and_remove_forced_change',
+    sql: `
+      CREATE TABLE IF NOT EXISTS system_settings (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL,
+        updated_by UUID REFERENCES users(id) ON DELETE SET NULL,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+
+      ALTER TABLE system_settings ENABLE ROW LEVEL SECURITY;
+
+      DO $$ BEGIN
+        IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticated') THEN
+          REVOKE ALL ON system_settings FROM authenticated;
+        END IF;
+      END $$;
+
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS uses_default_password BOOLEAN NOT NULL DEFAULT false;
+      ALTER TABLE users ALTER COLUMN password_hash DROP NOT NULL;
+
+      UPDATE users SET must_change_password = false WHERE must_change_password = true;
+
+      ALTER TABLE users DROP CONSTRAINT IF EXISTS chk_users_default_password_role;
+      ALTER TABLE users ADD CONSTRAINT chk_users_default_password_role CHECK (
+        (uses_default_password = false AND password_hash IS NOT NULL)
+        OR (uses_default_password = true AND role = 'employee')
+      );
+    `
   }
 ]
 

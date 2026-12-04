@@ -335,6 +335,16 @@ export async function canViewScreenshot(
     )
     if (!inAssignedScope) return false
   }
+  if (viewerId !== targetUserId) {
+    const pool = getPool()!
+    const targetRes = await pool.query<{ role: UserRole }>(
+      `SELECT role FROM users WHERE id = $1 LIMIT 1`,
+      [targetUserId]
+    )
+    if (targetRes.rows[0]?.role === 'super_admin') {
+      return false
+    }
+  }
   if (isAdminLike(viewerRole)) return true
   // manager: only users in projects they manage
   const pool = getPool()!
@@ -389,6 +399,12 @@ export async function listScreenshots(filter: {
           AND pm_mgr.role_in_project = 'manager'
           AND pm_usr.user_id = s.user_id
       )`
+    )
+  }
+
+  if (filter.viewerRole !== 'super_admin') {
+    conditions.push(
+      `EXISTS (SELECT 1 FROM users u_vis WHERE u_vis.id = s.user_id AND u_vis.role <> 'super_admin')`
     )
   }
 

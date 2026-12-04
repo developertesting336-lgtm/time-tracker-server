@@ -110,7 +110,12 @@ export const CreateUserSchema = z.object({
   email: z.string().email('Valid email is required'),
   name: z.string().min(1, 'name is required'),
   role: UserRoleSchema,
-  temporary_password: z.string().min(12, 'temporary_password must be at least 12 characters')
+  temporary_password: z
+    .union([
+      z.string().min(12, 'temporary_password must be at least 12 characters'),
+      z.literal('')
+    ])
+    .optional()
 })
 
 export const UpdateUserSchema = z.object({
@@ -119,9 +124,20 @@ export const UpdateUserSchema = z.object({
   is_active: z.boolean().optional()
 })
 
-export const ResetPasswordSchema = z.object({
-  temporary_password: z.string().min(12, 'temporary_password must be at least 12 characters')
-})
+export const ResetPasswordSchema = z
+  .object({
+    temporary_password: z
+      .string()
+      .min(12, 'temporary_password must be at least 12 characters')
+      .optional(),
+    use_default_password: z.boolean().optional()
+  })
+  .refine(
+    (d) =>
+      d.use_default_password === true ||
+      (typeof d.temporary_password === 'string' && d.temporary_password.length >= 12),
+    { message: 'Provide temporary_password (min 12 chars) or use_default_password: true' }
+  )
 
 export const UuidSchema = z.string().uuid('Invalid UUID')
 
@@ -171,7 +187,8 @@ export interface UserRecord {
   id: string
   email: string
   name: string
-  password_hash: string
+  password_hash: string | null
+  uses_default_password?: boolean
   role: UserRole
   is_active: boolean
   must_change_password: boolean

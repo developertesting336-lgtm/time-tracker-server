@@ -233,6 +233,10 @@ projectsRouter.post('/projects/:id/members', requireAuth, async (req: Authentica
       res.status(400).json({ error: 'Target user not found or inactive' })
       return
     }
+    if (req.user!.role !== 'super_admin' && targetUser.role === 'super_admin') {
+      res.status(403).json({ error: 'Forbidden' })
+      return
+    }
 
     if (
       parseResult.data.role_in_project === 'manager' &&

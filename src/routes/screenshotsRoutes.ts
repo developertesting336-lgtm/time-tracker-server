@@ -120,6 +120,10 @@ screenshotsRouter.put(
         res.status(404).json({ error: 'User not found' })
         return
       }
+      if (req.user!.role !== 'super_admin' && targetUser.role === 'super_admin') {
+        res.status(403).json({ error: 'Forbidden' })
+        return
+      }
 
       const settings = await upsertAdminScreenshotSettings({
         targetUserId: idResult.data,
@@ -841,6 +845,13 @@ screenshotsRouter.delete(
       res.status(403).json({ error: 'Forbidden' })
       return
     }
+    if (!isOwner && req.user.role !== 'super_admin') {
+      const targetUser = await getUserById(targetUserId)
+      if (targetUser?.role === 'super_admin') {
+        res.status(403).json({ error: 'Forbidden' })
+        return
+      }
+    }
 
     const rawIds = typeof req.query.ids === 'string' ? req.query.ids.trim() : undefined
     const rawOldest = typeof req.query.oldest === 'string' ? req.query.oldest.trim() : undefined
@@ -954,6 +965,13 @@ screenshotsRouter.delete(
       if (!isOwner && !isAdmin) {
         res.status(403).json({ error: 'Forbidden' })
         return
+      }
+      if (!isOwner && req.user.role !== 'super_admin') {
+        const owner = await getUserById(screenshot.user_id)
+        if (owner?.role === 'super_admin') {
+          res.status(403).json({ error: 'Forbidden' })
+          return
+        }
       }
 
       await logScreenshotAccess(screenshot.id, req.user.id, 'delete')

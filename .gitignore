@@ -4,3 +4,5 @@ dist/
 .env.*
 !.env.example
 *.log
+test-output.txt
+*-output.txt

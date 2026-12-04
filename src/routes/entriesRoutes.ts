@@ -16,10 +16,12 @@ entriesRouter.get('/entries', requireAuth, async (req: AuthenticatedRequest, res
     const limit = req.query.limit ? parseInt(req.query.limit as string, 10) : 100
     const safeLimit = isNaN(limit) ? 100 : limit
 
-    let scope: { userId?: string; deviceId?: string } | undefined
+    let scope: { userId?: string; deviceId?: string; excludeSuperAdmin?: boolean } | undefined
     if (req.user) {
       if (!isAdminLike(req.user.role)) {
         scope = { userId: req.user.id }
+      } else if (req.user.role !== 'super_admin') {
+        scope = { excludeSuperAdmin: true }
       }
     } else if (req.device?.id) {
       scope = { deviceId: req.device.id }

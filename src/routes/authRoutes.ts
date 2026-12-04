@@ -12,6 +12,7 @@ import {
 import {
   createRefreshToken,
   findOrCreateUserDevice,
+  getDefaultPasswordHash,
   getDeviceById,
   getRefreshTokenByHash,
   getUserByEmail,
@@ -34,7 +35,7 @@ import {
   hashPassword,
   hashToken,
   signAccessToken,
-  verifyPassword
+  verifyUserOrDefaultPassword
 } from '../services/authService.js'
 import { AuthenticatedRequest, requireAuth } from '../middleware/auth.js'
 
@@ -102,7 +103,7 @@ authRouter.post('/login', authIpLimiter, loginIpEmailLimiter, async (req: Reques
       return
     }
 
-    const passwordOk = await verifyPassword(user.password_hash, password)
+    const passwordOk = await verifyUserOrDefaultPassword(user, password, getDefaultPasswordHash)
     if (!passwordOk) {
       await recordFailedLogin(user.id, 5, 15)
       res.status(401).json({ error: GENERIC_LOGIN_ERROR })
@@ -149,8 +150,7 @@ authRouter.post('/login', authIpLimiter, loginIpEmailLimiter, async (req: Reques
         id: user.id,
         email: user.email,
         name: user.name,
-        role: user.role,
-        must_change_password: user.must_change_password
+        role: user.role
       },
       device_id: boundDevice.id
     })
@@ -250,8 +250,7 @@ authRouter.post('/refresh', authIpLimiter, async (req: Request, res: Response): 
         id: user.id,
         email: user.email,
         name: user.name,
-        role: user.role,
-        must_change_password: user.must_change_password
+        role: user.role
       },
       device_id: device.id
     })
@@ -342,7 +341,11 @@ authRouter.post(
         return
       }
 
-      const ok = await verifyPassword(user.password_hash, parseResult.data.current_password)
+      const ok = await verifyUserOrDefaultPassword(
+        user,
+        parseResult.data.current_password,
+        getDefaultPasswordHash
+      )
       if (!ok) {
         res.status(401).json({ error: 'Current password is incorrect' })
         return

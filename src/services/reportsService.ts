@@ -139,6 +139,15 @@ function buildWhereClause(filter: ReportFilter): { sql: string; params: unknown[
     conditions.push(`t.user_id = $${params.length}`)
   }
 
+  if (filter.viewerRole !== 'super_admin') {
+    conditions.push(
+      `EXISTS (
+        SELECT 1 FROM users u_vis
+        WHERE u_vis.id = t.user_id AND u_vis.role <> 'super_admin'
+      )`
+    )
+  }
+
   if (filter.viewerRole === 'manager') {
     params.push(filter.viewerId)
     conditions.push(

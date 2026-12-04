@@ -118,7 +118,6 @@ describe('Phase 1 real-route login, blocked-account & RLS regressions', () => {
       expect(Object.keys(res.body.user).sort()).toEqual([
         'email',
         'id',
-        'must_change_password',
         'name',
         'role'
       ])
@@ -126,8 +125,7 @@ describe('Phase 1 real-route login, blocked-account & RLS regressions', () => {
         id: user.id,
         email,
         name: `Reg ${role}`,
-        role,
-        must_change_password: false
+        role
       })
     }
   })
@@ -204,9 +202,9 @@ describe('Phase 1 real-route login, blocked-account & RLS regressions', () => {
 
     const auditRes = await pool.query(
       `INSERT INTO audit_logs (actor_id, action, target_type, target_id, metadata)
-       VALUES ($1, 'test.rls_check', 'user', $1, '{"ok":true}'::jsonb)
+       VALUES ($1, 'test.rls_check', 'user', $2, '{"ok":true}'::jsonb)
        RETURNING id, action`,
-      [adminUser.id]
+      [adminUser.id, adminUser.id]
     )
     expect(auditRes.rows[0].action).toBe('test.rls_check')
   })
