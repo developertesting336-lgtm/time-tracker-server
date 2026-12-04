@@ -66,12 +66,35 @@ export function getRefreshTokenTtlDays(): number {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : 30
 }
 
+export function getWebOrigins(): string[] {
+  const raw = process.env.WEB_ORIGINS
+  if (!raw) return []
+  return raw
+    .split(',')
+    .map((o) => o.trim())
+    .filter((o) => o.length > 0 && o !== '*')
+}
 function parsePositiveIntEnv(key: string, defaultVal: number): number {
   const raw = process.env[key]
   const parsed = raw ? parseInt(raw, 10) : defaultVal
   return Number.isFinite(parsed) && parsed > 0 ? parsed : defaultVal
 }
 
+export function getSupabaseUrl(): string {
+  return (process.env.SUPABASE_URL || '').trim().replace(/\/+$/, '')
+}
+
+export function getSupabaseServiceRoleKey(): string {
+  return (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim()
+}
+
+export function getScreenshotBucket(): string {
+  return (process.env.SCREENSHOT_BUCKET || '').trim()
+}
+
+export function getScreenshotRetentionDays(): number {
+  return parsePositiveIntEnv('SCREENSHOT_RETENTION_DAYS', 30)
+}
 export function getScreenshotMaxBytes(): number {
   return parsePositiveIntEnv('SCREENSHOT_MAX_BYTES', 512_000)
 }
@@ -84,24 +107,8 @@ export function getScreenshotConsentVersion(): number {
   return parsePositiveIntEnv('SCREENSHOT_CONSENT_VERSION', 1)
 }
 
-export function getScreenshotRetentionDays(): number {
-  return parsePositiveIntEnv('SCREENSHOT_RETENTION_DAYS', 30)
-}
-
-export function getScreenshotBucket(): string {
-  return (process.env.SCREENSHOT_BUCKET || '').trim()
-}
-
 export function getScreenshotMaxPerUser(): number {
   return parsePositiveIntEnv('SCREENSHOT_MAX_PER_USER', 10)
-}
-
-export function getSupabaseUrl(): string {
-  return process.env.SUPABASE_URL || ''
-}
-
-export function getSupabaseServiceRoleKey(): string {
-  return process.env.SUPABASE_SERVICE_ROLE_KEY || ''
 }
 
 export function isSuperAdminEnabled(): boolean {

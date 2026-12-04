@@ -23,6 +23,7 @@ import {
   updateUser
 } from '../db.js'
 import { hashPassword, verifyUserOrDefaultPassword } from '../services/authService.js'
+import { deleteUserScreenshots } from '../services/screenshotsService.js'
 import { listAdminUsers, SuperAdminServiceError } from '../services/superAdminService.js'
 import { AuthenticatedRequest, requireAuth, requireExactRole, requireRole } from '../middleware/auth.js'
 
@@ -258,6 +259,9 @@ usersRouter.patch('/users/:id', async (req: AuthenticatedRequest, res: Response)
     if (!updated) {
       res.status(404).json({ error: 'User not found' })
       return
+    }
+    if (parseResult.data.is_active === false) {
+      await deleteUserScreenshots(targetId)
     }
     res.json({ user: updated })
   } catch (err) {

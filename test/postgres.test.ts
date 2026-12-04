@@ -14,6 +14,11 @@ import { createApp } from '../src/app.js'
 import { hashPassword } from '../src/services/authService.js'
 import { seedDevUsers } from '../scripts/seed-dev.js'
 import {
+  InMemoryScreenshotStorage,
+  setScreenshotStorageForTest
+} from '../src/services/screenshotStorage.js'
+import { purgeExpiredScreenshots } from '../src/services/screenshotsService.js'
+import {
   initDb,
   getPool,
   isUsingMemoryFallback,
@@ -36,7 +41,13 @@ const ALLOWED_TABLES = new Set([
   'project_members',
   'input_buckets',
   'admin_permissions',
-  'audit_logs'
+  'audit_logs',
+  'system_settings',
+  'screenshot_settings',
+  'screenshot_consents',
+  'screenshots',
+  'screenshot_access_log',
+  'screenshot_requests'
 ])
 
 function stripQuotesAndTrim(val: string): string {
@@ -56,25 +67,56 @@ function getDbIdentity(rawUrl: string): string {
 }
 
 function assertSafeTestDb(): string {
+  if ((process.env.NODE_ENV || '').trim().toLowerCase() === 'production') {
+    throw new Error('Aborting: refusing to run Postgres tests when NODE_ENV is production')
+  }
+
   const rawUrl = process.env.TEST_DATABASE_URL
   if (!rawUrl) {
     throw new Error('Aborting: TEST_DATABASE_URL is not set in .env.test')
   }
   const testUrl = stripQuotesAndTrim(rawUrl)
 
+  const envPath = path.resolve(process.cwd(), '.env')
+  if (fs.existsSync(envPath)) {
+    const envParsed = dotenv.parse(fs.readFileSync(envPath, 'utf8'))
+    const prodUrl = envParsed.DATABASE_URL ? stripQuotesAndTrim(envParsed.DATABASE_URL) : ''
+    if (prodUrl && prodUrl === testUrl) {
+      throw new Error('Aborting: TEST_DATABASE_URL must not match DATABASE_URL in .env')
+    }
+  }
+
   const allowWipe = stripQuotesAndTrim(process.env.ALLOW_TEST_DB_WIPE || '')
   if (allowWipe !== 'yes') {
     throw new Error('Aborting: ALLOW_TEST_DB_WIPE must equal "yes"')
   }
-  const rawAllowlist = process.env.TEST_DB_HOST_ALLOWLIST
-  if (!rawAllowlist) {
-    throw new Error('Aborting: TEST_DB_HOST_ALLOWLIST is not set')
-  }
-  const allowlistHost = stripQuotesAndTrim(rawAllowlist)
 
-  const parsedHost = new URL(testUrl).hostname
-  if (parsedHost !== allowlistHost) {
-    throw new Error('Aborting: host mismatch')
+  const rawAllowlist =
+    process.env.TEST_DATABASE_ALLOWED_HOST || process.env.TEST_DB_HOST_ALLOWLIST
+  if (!rawAllowlist) {
+    throw new Error('Aborting: TEST_DATABASE_ALLOWED_HOST is not set in .env.test')
+  }
+  const allowedHosts = stripQuotesAndTrim(rawAllowlist)
+    .split(',')
+    .map((h) => h.trim())
+    .filter(Boolean)
+
+  let parsed: URL
+  try {
+    parsed = new URL(testUrl)
+  } catch {
+    throw new Error('Aborting: TEST_DATABASE_URL is not a valid URL')
+  }
+
+  const parsedHost = parsed.hostname
+  const parsedDbName = parsed.pathname.replace(/^\/+/, '')
+
+  if (!allowedHosts.includes(parsedHost)) {
+    throw new Error('Aborting: test database host does not match TEST_DATABASE_ALLOWED_HOST')
+  }
+
+  if (!parsedDbName.toLowerCase().includes('test')) {
+    throw new Error('Aborting: test database name must contain "test"')
   }
 
   const devEnvPath = path.resolve(process.cwd(), '.env')
@@ -144,12 +186,18 @@ describe('PostgreSQL Migrations (real Postgres)', () => {
     const migRes1 = await pool.query<{ version: number; name: string; applied_at: Date }>(
       'SELECT version, name, applied_at FROM schema_migrations ORDER BY version ASC'
     )
-    expect(migRes1.rows.map((r) => r.version)).toEqual([1, 2, 3, 4, 8, 9])
+    expect(migRes1.rows.map((r) => r.version)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11])
     expect(migRes1.rows[0].name).toBe('initial_schema')
     expect(migRes1.rows[1].name).toBe('auth_roles_and_rls')
     expect(migRes1.rows[2].name).toBe('projects_members_and_flags')
     expect(migRes1.rows[3].name).toBe('input_buckets_and_rls')
-    expect(migRes1.rows[4].name).toBe('super_admin_and_audit')
+    expect(migRes1.rows[4].name).toBe('reporting_indexes')
+    expect(migRes1.rows[5].name).toBe('screenshots_and_consent')
+    expect(migRes1.rows[6].name).toBe('screenshot_requests_and_cap')
+    expect(migRes1.rows[7].name).toBe('super_admin_and_audit')
+    expect(migRes1.rows[8].name).toBe('cascade_block_marker')
+    expect(migRes1.rows[9].name).toBe('default_password_and_remove_forced_change')
+    expect(migRes1.rows[10].name).toBe('rename_employee_to_user')
 
     const rlsRes = await pool.query<{ relname: string; relrowsecurity: boolean }>(
       `SELECT relname, relrowsecurity FROM pg_class
@@ -173,12 +221,13 @@ describe('PostgreSQL Migrations (real Postgres)', () => {
     const migRes2 = await pool2.query<{ version: number; name: string; applied_at: Date }>(
       'SELECT version, name, applied_at FROM schema_migrations ORDER BY version ASC'
     )
-    expect(migRes2.rows).toHaveLength(5)
+    expect(migRes2.rows).toHaveLength(11)
     expect(migRes2.rows[0].applied_at.getTime()).toBe(migRes1.rows[0].applied_at.getTime())
     expect(migRes2.rows[1].applied_at.getTime()).toBe(migRes1.rows[1].applied_at.getTime())
     expect(migRes2.rows[2].applied_at.getTime()).toBe(migRes1.rows[2].applied_at.getTime())
     expect(migRes2.rows[3].applied_at.getTime()).toBe(migRes1.rows[3].applied_at.getTime())
     expect(migRes2.rows[4].applied_at.getTime()).toBe(migRes1.rows[4].applied_at.getTime())
+    expect(migRes2.rows[5].applied_at.getTime()).toBe(migRes1.rows[5].applied_at.getTime())
 
     const projRes2 = await pool2.query<{ count: string }>('SELECT COUNT(*) as count FROM projects')
     expect(Number(projRes2.rows[0].count)).toBe(3)
@@ -1265,4 +1314,1270 @@ describe('PostgreSQL Migrations (real Postgres)', () => {
       expect(healthRes.status).toBe(200)
     })
   })
+
+  it('supports cookie-based web-auth (/api/web-auth/*) with CSRF header, rotation, reuse detection, logout, and employee 403', async () => {
+    const app = createApp()
+    const pool = getPool()!
+
+    const mgrEmail = 'web-mgr@example.com'
+    const empEmail = 'web-emp@example.com'
+    const pass = 'WebAuthPassword123!'
+    const hash = await hashPassword(pass)
+
+    await pool.query(
+      `INSERT INTO users (email, name, password_hash, role, must_change_password)
+       VALUES ($1, 'Web Manager', $3, 'manager', false), ($2, 'Web Emp', $3, 'employee', false)`,
+      [mgrEmail, empEmail, hash]
+    )
+
+    // 1. Employee is rejected with 403
+    const empRes = await request(app)
+      .post('/api/web-auth/login')
+      .send({ email: empEmail, password: pass })
+    expect(empRes.status).toBe(403)
+
+    // 2. Manager login sets httpOnly refresh cookie scoped to /api/web-auth and omits refresh_token from JSON
+    const loginRes = await request(app)
+      .post('/api/web-auth/login')
+      .send({ email: mgrEmail, password: pass })
+    expect(loginRes.status).toBe(200)
+    expect(loginRes.body.access_token).toBeTruthy()
+    expect(loginRes.body.refresh_token).toBeUndefined()
+    expect(loginRes.body.user.role).toBe('manager')
+
+    const setCookies = loginRes.headers['set-cookie'] as unknown as string[]
+    expect(Array.isArray(setCookies)).toBe(true)
+    const refreshCookie = setCookies.find((c) => c.startsWith('tt_web_refresh='))!
+    expect(refreshCookie).toContain('HttpOnly')
+    expect(refreshCookie).toContain('Path=/api/web-auth')
+    expect(refreshCookie).toContain('SameSite=Lax')
+    const cookiePair1 = refreshCookie.split(';')[0]
+
+    // 3. /api/web-auth/me returns manager user
+    const meRes = await request(app)
+      .get('/api/web-auth/me')
+      .set('Authorization', `Bearer ${loginRes.body.access_token}`)
+    expect(meRes.status).toBe(200)
+    expect(meRes.body.user.email).toBe(mgrEmail)
+
+    // 4. Refresh without X-Requested-With is rejected with 403
+    const noCsrfRes = await request(app)
+      .post('/api/web-auth/refresh')
+      .set('Cookie', cookiePair1)
+    expect(noCsrfRes.status).toBe(403)
+
+    // 5. Refresh with cookie + X-Requested-With rotates cookie & returns new access_token
+    const refreshRes = await request(app)
+      .post('/api/web-auth/refresh')
+      .set('Cookie', cookiePair1)
+      .set('X-Requested-With', 'XMLHttpRequest')
+    expect(refreshRes.status).toBe(200)
+    expect(refreshRes.body.access_token).toBeTruthy()
+    expect(refreshRes.body.refresh_token).toBeUndefined()
+    const setCookies2 = refreshRes.headers['set-cookie'] as unknown as string[]
+    const cookiePair2 = setCookies2.find((c) => c.startsWith('tt_web_refresh='))!.split(';')[0]
+    expect(cookiePair2).not.toBe(cookiePair1)
+
+    // 6. Reuse of old refresh cookie after 10s revokes device refresh tokens
+    await pool.query(
+      `UPDATE refresh_tokens SET revoked_at = NOW() - INTERVAL '15 seconds' WHERE user_id = $1 AND revoked_at IS NOT NULL`,
+      [loginRes.body.user.id]
+    )
+    const reuseRes = await request(app)
+      .post('/api/web-auth/refresh')
+      .set('Cookie', cookiePair1)
+      .set('X-Requested-With', 'XMLHttpRequest')
+    expect(reuseRes.status).toBe(401)
+
+    const revokedFollowup = await request(app)
+      .post('/api/web-auth/refresh')
+      .set('Cookie', cookiePair2)
+      .set('X-Requested-With', 'XMLHttpRequest')
+    expect(revokedFollowup.status).toBe(401)
+
+    // 7. Re-login & logout without CSRF fails (403); with CSRF clears cookie and revokes token
+    const loginRes2 = await request(app)
+      .post('/api/web-auth/login')
+      .send({ email: mgrEmail, password: pass })
+    const cookiePair3 = (loginRes2.headers['set-cookie'] as unknown as string[])
+      .find((c) => c.startsWith('tt_web_refresh='))!
+      .split(';')[0]
+
+    const logoutNoCsrf = await request(app)
+      .post('/api/web-auth/logout')
+      .set('Cookie', cookiePair3)
+    expect(logoutNoCsrf.status).toBe(403)
+
+    const logoutRes = await request(app)
+      .post('/api/web-auth/logout')
+      .set('Cookie', cookiePair3)
+      .set('X-Requested-With', 'XMLHttpRequest')
+    expect(logoutRes.status).toBe(200)
+    expect(logoutRes.body.success).toBe(true)
+    const clearedCookie = (logoutRes.headers['set-cookie'] as unknown as string[]).find((c) =>
+      c.startsWith('tt_web_refresh=')
+    )!
+    expect(clearedCookie).toMatch(/Expires=Thu, 01 Jan 1970|Max-Age=0/i)
+
+    // 8. Desktop /api/auth/login still returns refresh_token in JSON
+    const desktopLogin = await request(app)
+      .post('/api/auth/login')
+      .send({
+        email: empEmail,
+        password: pass,
+        device: { name: 'DesktopPC', platform: 'win32', hostname: 'desk' }
+      })
+    expect(desktopLogin.status).toBe(200)
+    expect(desktopLogin.body.refresh_token).toBeTruthy()
+  }, 30_000)
+
+  it('provides scoped /api/reports/* (summary, by-user, by-project, by-day) with open_entries separation, bucket totals, employee 403, and 366-day cap', async () => {
+    const app = createApp()
+    const pool = getPool()!
+
+    const adminEmail = 'rep-admin@example.com'
+    const mgrEmail = 'rep-mgr@example.com'
+    const emp1Email = 'rep-emp1@example.com'
+    const emp2Email = 'rep-emp2@example.com'
+    const pass = 'ReportsTestPass123!'
+    const hash = await hashPassword(pass)
+
+    await pool.query(
+      `INSERT INTO users (email, name, password_hash, role, must_change_password)
+       VALUES
+         ($1, 'Rep Admin', $5, 'admin', false),
+         ($2, 'Rep Manager', $5, 'manager', false),
+         ($3, 'Rep Emp1', $5, 'employee', false),
+         ($4, 'Rep Emp2', $5, 'employee', false)`,
+      [adminEmail, mgrEmail, emp1Email, emp2Email, hash]
+    )
+
+    const [adminL, mgrL, emp1L, emp2L] = await Promise.all([
+      request(app).post('/api/auth/login').send({
+        email: adminEmail,
+        password: pass,
+        device: { name: 'A', platform: 'win32', hostname: 'a' }
+      }),
+      request(app).post('/api/auth/login').send({
+        email: mgrEmail,
+        password: pass,
+        device: { name: 'M', platform: 'win32', hostname: 'm' }
+      }),
+      request(app).post('/api/auth/login').send({
+        email: emp1Email,
+        password: pass,
+        device: { name: 'E1', platform: 'win32', hostname: 'e1' }
+      }),
+      request(app).post('/api/auth/login').send({
+        email: emp2Email,
+        password: pass,
+        device: { name: 'E2', platform: 'win32', hostname: 'e2' }
+      })
+    ])
+
+    const adminTok = adminL.body.access_token as string
+    const mgrTok = mgrL.body.access_token as string
+    const emp1Tok = emp1L.body.access_token as string
+    const emp2Tok = emp2L.body.access_token as string
+
+    // Admin creates two projects: managedProj (mgr is manager) and otherProj (mgr is NOT manager)
+    const managedProjRes = await request(app)
+      .post('/api/projects')
+      .set('Authorization', `Bearer ${adminTok}`)
+      .send({ name: 'Managed Report Project' })
+    const otherProjRes = await request(app)
+      .post('/api/projects')
+      .set('Authorization', `Bearer ${adminTok}`)
+      .send({ name: 'Other Report Project' })
+
+    const managedProjId = managedProjRes.body.project.id as string
+    const otherProjId = otherProjRes.body.project.id as string
+
+    // Assign mgr as manager of managedProjId, and emp1 as member of managedProjId
+    await request(app)
+      .post(`/api/projects/${managedProjId}/members`)
+      .set('Authorization', `Bearer ${adminTok}`)
+      .send({ user_id: mgrL.body.user.id, role_in_project: 'manager' })
+    await request(app)
+      .post(`/api/projects/${managedProjId}/members`)
+      .set('Authorization', `Bearer ${adminTok}`)
+      .send({ user_id: emp1L.body.user.id, role_in_project: 'member' })
+
+    // Assign emp2 to otherProjId
+    await request(app)
+      .post(`/api/projects/${otherProjId}/members`)
+      .set('Authorization', `Bearer ${adminTok}`)
+      .send({ user_id: emp2L.body.user.id, role_in_project: 'member' })
+
+    // Emp1 pushes: 1 closed entry (120_000ms) with 2 input buckets + 1 running entry (duration_ms: 0) on managedProjId
+    const e1Closed = crypto.randomUUID()
+    const e1Open = crypto.randomUUID()
+    await request(app)
+      .post('/api/sync/push')
+      .set('Authorization', `Bearer ${emp1Tok}`)
+      .send({
+        entries: [
+          {
+            id: e1Closed,
+            project_id: managedProjId,
+            started_at: '2026-11-20T09:00:00.000Z',
+            ended_at: '2026-11-20T09:02:00.000Z',
+            duration_ms: 120_000,
+            status: 'stopped',
+            updated_at: '2026-11-20T09:02:00.000Z',
+            activity_segments: []
+          },
+          {
+            id: e1Open,
+            project_id: managedProjId,
+            started_at: '2026-11-20T10:00:00.000Z',
+            ended_at: null,
+            duration_ms: 0,
+            status: 'running',
+            updated_at: '2026-11-20T10:01:00.000Z',
+            activity_segments: []
+          }
+        ],
+        input_buckets: [
+          {
+            id: 'rb-1',
+            entry_id: e1Closed,
+            bucket_start: '2026-11-20T09:00:00.000Z',
+            key_count: 100,
+            click_count: 20,
+            mouse_active_seconds: 40
+          },
+          {
+            id: 'rb-2',
+            entry_id: e1Closed,
+            bucket_start: '2026-11-20T09:01:00.000Z',
+            key_count: 50,
+            click_count: 10,
+            mouse_active_seconds: 20
+          }
+        ]
+      })
+
+    // Emp2 pushes: 1 closed entry (60_000ms) on otherProjId + 1 flagged (unknown project) entry (30_000ms)
+    const e2Other = crypto.randomUUID()
+    const e2Flagged = crypto.randomUUID()
+    await request(app)
+      .post('/api/sync/push')
+      .set('Authorization', `Bearer ${emp2Tok}`)
+      .send({
+        entries: [
+          {
+            id: e2Other,
+            project_id: otherProjId,
+            started_at: '2026-11-20T11:00:00.000Z',
+            ended_at: '2026-11-20T11:01:00.000Z',
+            duration_ms: 60_000,
+            status: 'stopped',
+            updated_at: '2026-11-20T11:01:00.000Z',
+            activity_segments: []
+          },
+          {
+            id: e2Flagged,
+            project_id: 'proj_does_not_exist',
+            started_at: '2026-11-21T12:00:00.000Z',
+            ended_at: '2026-11-21T12:00:30.000Z',
+            duration_ms: 30_000,
+            status: 'stopped',
+            updated_at: '2026-11-21T12:00:30.000Z',
+            activity_segments: []
+          }
+        ]
+      })
+
+    // 1. Employee gets 403 on all /api/reports/*
+    const empSummary = await request(app)
+      .get('/api/reports/summary?from=2026-11-19&to=2026-11-22')
+      .set('Authorization', `Bearer ${emp1Tok}`)
+    expect(empSummary.status).toBe(403)
+
+    // 2. Date range > 366 days is rejected with 400
+    const tooLongRes = await request(app)
+      .get('/api/reports/summary?from=2025-01-01&to=2026-11-22')
+      .set('Authorization', `Bearer ${adminTok}`)
+    expect(tooLongRes.status).toBe(400)
+
+    // 3. Manager sees ONLY managedProjId (120_000ms closed, 1 open entry, 150 keys / 30 clicks / 60s)
+    const mgrSummary = await request(app)
+      .get('/api/reports/summary?from=2026-11-19&to=2026-11-22')
+      .set('Authorization', `Bearer ${mgrTok}`)
+    expect(mgrSummary.status).toBe(200)
+    expect(mgrSummary.body.totals).toEqual({
+      entry_count: 1,
+      total_duration_ms: 120_000,
+      flagged_entries_count: 0,
+      input_totals: {
+        key_count: 150,
+        click_count: 30,
+        mouse_active_seconds: 60
+      }
+    })
+    expect(mgrSummary.body.open_entries.count).toBe(1)
+    expect(mgrSummary.body.open_entries.entries[0].id).toBe(e1Open)
+
+    // 4. Admin sees all closed entries in range (120_000 + 60_000 + 30_000 = 210_000ms), 1 flagged, 1 open
+    const adminSummary = await request(app)
+      .get('/api/reports/summary?from=2026-11-19&to=2026-11-22')
+      .set('Authorization', `Bearer ${adminTok}`)
+    expect(adminSummary.status).toBe(200)
+    expect(adminSummary.body.totals.entry_count).toBe(3)
+    expect(adminSummary.body.totals.total_duration_ms).toBe(210_000)
+    expect(adminSummary.body.totals.flagged_entries_count).toBe(1)
+    expect(adminSummary.body.totals.input_totals).toEqual({
+      key_count: 150,
+      click_count: 30,
+      mouse_active_seconds: 60
+    })
+
+    // 5. /by-user, /by-project, /by-day with pagination
+    const byUserRes = await request(app)
+      .get('/api/reports/by-user?from=2026-11-19&to=2026-11-22&limit=1&offset=0')
+      .set('Authorization', `Bearer ${adminTok}`)
+    expect(byUserRes.status).toBe(200)
+    expect(byUserRes.body.total).toBe(2)
+    expect(byUserRes.body.items).toHaveLength(1)
+
+    const byProjectRes = await request(app)
+      .get('/api/reports/by-project?from=2026-11-19&to=2026-11-22')
+      .set('Authorization', `Bearer ${mgrTok}`)
+    expect(byProjectRes.status).toBe(200)
+    expect(byProjectRes.body.items.map((p: any) => p.project_id)).toEqual([managedProjId])
+
+    const byDayRes = await request(app)
+      .get('/api/reports/by-day?from=2026-11-19&to=2026-11-22')
+      .set('Authorization', `Bearer ${adminTok}`)
+    expect(byDayRes.status).toBe(200)
+    expect(byDayRes.body.items.map((d: any) => d.date)).toEqual(['2026-11-20', '2026-11-21'])
+  }, 45_000)
+
+  it('supports screenshots lifecycle (settings, consent, upload validation, idempotency, scoping, signed URL log, delete, purge, deactivation cascade)', async () => {
+    const fakeStorage = new InMemoryScreenshotStorage()
+    setScreenshotStorageForTest(fakeStorage)
+    const app = createApp()
+    const pool = getPool()!
+
+    const adminEmail = 'ss-admin@example.com'
+    const mgrEmail = 'ss-mgr@example.com'
+    const emp1Email = 'ss-emp1@example.com'
+    const emp2Email = 'ss-emp2@example.com'
+    const pass = 'ScreenshotPass123!'
+    const hash = await hashPassword(pass)
+
+    await pool.query(
+      `INSERT INTO users (email, name, password_hash, role, must_change_password)
+       VALUES
+         ($1, 'SS Admin', $5, 'admin', false),
+         ($2, 'SS Manager', $5, 'manager', false),
+         ($3, 'SS Emp1', $5, 'employee', false),
+         ($4, 'SS Emp2', $5, 'employee', false)`,
+      [adminEmail, mgrEmail, emp1Email, emp2Email, hash]
+    )
+
+    const [adminL, mgrL, emp1L, emp2L] = await Promise.all([
+      request(app).post('/api/auth/login').send({
+        email: adminEmail,
+        password: pass,
+        device: { name: 'A', platform: 'win32', hostname: 'a' }
+      }),
+      request(app).post('/api/auth/login').send({
+        email: mgrEmail,
+        password: pass,
+        device: { name: 'M', platform: 'win32', hostname: 'm' }
+      }),
+      request(app).post('/api/auth/login').send({
+        email: emp1Email,
+        password: pass,
+        device: { name: 'E1', platform: 'win32', hostname: 'e1' }
+      }),
+      request(app).post('/api/auth/login').send({
+        email: emp2Email,
+        password: pass,
+        device: { name: 'E2', platform: 'win32', hostname: 'e2' }
+      })
+    ])
+
+    const adminTok = adminL.body.access_token as string
+    const mgrTok = mgrL.body.access_token as string
+    const emp1Tok = emp1L.body.access_token as string
+    const emp2Tok = emp2L.body.access_token as string
+    const emp1Id = emp1L.body.user.id as string
+    const emp2Id = emp2L.body.user.id as string
+
+    // Manager manages a project with emp1, NOT emp2
+    const projRes = await request(app)
+      .post('/api/projects')
+      .set('Authorization', `Bearer ${adminTok}`)
+      .send({ name: 'SS Managed Project' })
+    const projId = projRes.body.project.id as string
+    await request(app)
+      .post(`/api/projects/${projId}/members`)
+      .set('Authorization', `Bearer ${adminTok}`)
+      .send({ user_id: mgrL.body.user.id, role_in_project: 'manager' })
+    await request(app)
+      .post(`/api/projects/${projId}/members`)
+      .set('Authorization', `Bearer ${adminTok}`)
+      .send({ user_id: emp1Id, role_in_project: 'member' })
+
+    // 1. Settings default off
+    const defaultSettings = await request(app)
+      .get('/api/screenshots/settings')
+      .set('Authorization', `Bearer ${emp1Tok}`)
+    expect(defaultSettings.status).toBe(200)
+    expect(defaultSettings.body).toEqual({
+      enabled: false,
+      interval_minutes: 10,
+      consent_version_required: 1,
+      consent_accepted: false
+    })
+
+    // 2. Manager cannot change settings (403); admin can
+    const mgrSet = await request(app)
+      .put(`/api/admin/users/${emp1Id}/screenshot-settings`)
+      .set('Authorization', `Bearer ${mgrTok}`)
+      .send({ enabled: true, interval_minutes: 5 })
+    expect(mgrSet.status).toBe(403)
+
+    const adminSet = await request(app)
+      .put(`/api/admin/users/${emp1Id}/screenshot-settings`)
+      .set('Authorization', `Bearer ${adminTok}`)
+      .send({ enabled: true, interval_minutes: 5 })
+    expect(adminSet.status).toBe(200)
+    expect(adminSet.body.settings.enabled).toBe(true)
+
+    await request(app)
+      .put(`/api/admin/users/${emp2Id}/screenshot-settings`)
+      .set('Authorization', `Bearer ${adminTok}`)
+      .send({ enabled: true, interval_minutes: 10 })
+
+    // Create open and stopped entries for emp1 and open entry for emp2
+    const emp1OpenEntry = crypto.randomUUID()
+    const emp1StoppedEntry = crypto.randomUUID()
+    const emp2OpenEntry = crypto.randomUUID()
+    const nowIso = new Date().toISOString()
+    const startedIso = new Date(Date.now() - 120_000).toISOString()
+
+    await request(app)
+      .post('/api/sync/push')
+      .set('Authorization', `Bearer ${emp1Tok}`)
+      .send({
+        entries: [
+          {
+            id: emp1OpenEntry,
+            project_id: projId,
+            started_at: startedIso,
+            ended_at: null,
+            duration_ms: 0,
+            status: 'running',
+            updated_at: nowIso,
+            activity_segments: []
+          },
+          {
+            id: emp1StoppedEntry,
+            project_id: projId,
+            started_at: startedIso,
+            ended_at: nowIso,
+            duration_ms: 120_000,
+            status: 'stopped',
+            updated_at: nowIso,
+            activity_segments: []
+          }
+        ]
+      })
+
+    await request(app)
+      .post('/api/sync/push')
+      .set('Authorization', `Bearer ${emp2Tok}`)
+      .send({
+        entries: [
+          {
+            id: emp2OpenEntry,
+            project_id: `personal_${emp2Id}`,
+            started_at: startedIso,
+            ended_at: null,
+            duration_ms: 0,
+            status: 'running',
+            updated_at: nowIso,
+            activity_segments: []
+          }
+        ]
+      })
+
+    const fakeJpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46])
+    const ss1Id = crypto.randomUUID()
+
+    // 3. Consent required before upload
+    const noConsentRes = await request(app)
+      .post(`/api/screenshots/${ss1Id}?entry_id=${emp1OpenEntry}&captured_at=${encodeURIComponent(nowIso)}`)
+      .set('Authorization', `Bearer ${emp1Tok}`)
+      .set('Content-Type', 'image/jpeg')
+      .send(fakeJpeg)
+    expect(noConsentRes.status).toBe(403)
+    expect(noConsentRes.body.error).toBe('consent_required')
+
+    // Accept consent for emp1 and emp2
+    const consentRes = await request(app)
+      .post('/api/screenshots/consent')
+      .set('Authorization', `Bearer ${emp1Tok}`)
+    expect(consentRes.status).toBe(200)
+    expect(consentRes.body.accepted).toBe(true)
+
+    await request(app).post('/api/screenshots/consent').set('Authorization', `Bearer ${emp2Tok}`)
+
+    // 4. Upload happy path
+    const uploadRes = await request(app)
+      .post(`/api/screenshots/${ss1Id}?entry_id=${emp1OpenEntry}&captured_at=${encodeURIComponent(nowIso)}&width=1280&height=720`)
+      .set('Authorization', `Bearer ${emp1Tok}`)
+      .set('Content-Type', 'image/jpeg')
+      .send(fakeJpeg)
+    expect(uploadRes.status).toBe(201)
+    expect(fakeStorage.objects.size).toBe(1)
+
+    // 5. Idempotent re-upload returns 200 and does not store twice
+    const reuploadRes = await request(app)
+      .post(`/api/screenshots/${ss1Id}?entry_id=${emp1OpenEntry}&captured_at=${encodeURIComponent(nowIso)}`)
+      .set('Authorization', `Bearer ${emp1Tok}`)
+      .set('Content-Type', 'image/jpeg')
+      .send(fakeJpeg)
+    expect(reuploadRes.status).toBe(200)
+    expect(reuploadRes.body.deduplicated).toBe(true)
+    expect(fakeStorage.objects.size).toBe(1)
+
+    // 6. Wrong owner entry rejected (403), stopped entry (409), non-JPEG (400), oversize (413)
+    const wrongOwner = await request(app)
+      .post(`/api/screenshots/${crypto.randomUUID()}?entry_id=${emp2OpenEntry}&captured_at=${encodeURIComponent(nowIso)}`)
+      .set('Authorization', `Bearer ${emp1Tok}`)
+      .set('Content-Type', 'image/jpeg')
+      .send(fakeJpeg)
+    expect(wrongOwner.status).toBe(403)
+
+    const stoppedErr = await request(app)
+      .post(`/api/screenshots/${crypto.randomUUID()}?entry_id=${emp1StoppedEntry}&captured_at=${encodeURIComponent(nowIso)}`)
+      .set('Authorization', `Bearer ${emp1Tok}`)
+      .set('Content-Type', 'image/jpeg')
+      .send(fakeJpeg)
+    expect(stoppedErr.status).toBe(409)
+    expect(stoppedErr.body.error).toBe('entry_not_open')
+
+    const nonJpeg = await request(app)
+      .post(`/api/screenshots/${crypto.randomUUID()}?entry_id=${emp1OpenEntry}&captured_at=${encodeURIComponent(nowIso)}`)
+      .set('Authorization', `Bearer ${emp1Tok}`)
+      .set('Content-Type', 'image/jpeg')
+      .send(Buffer.from('not-a-jpeg-image'))
+    expect(nonJpeg.status).toBe(400)
+    expect(nonJpeg.body.error).toBe('invalid_image')
+
+    const oversize = await request(app)
+      .post(`/api/screenshots/${crypto.randomUUID()}?entry_id=${emp1OpenEntry}&captured_at=${encodeURIComponent(nowIso)}`)
+      .set('Authorization', `Bearer ${emp1Tok}`)
+      .set('Content-Type', 'image/jpeg')
+      .send(Buffer.alloc(512_001, 0xff))
+    expect(oversize.status).toBe(413)
+    expect(oversize.body.error).toBe('too_large')
+
+    // Emp2 uploads a screenshot
+    const ss2Id = crypto.randomUUID()
+    const upload2 = await request(app)
+      .post(`/api/screenshots/${ss2Id}?entry_id=${emp2OpenEntry}&captured_at=${encodeURIComponent(nowIso)}`)
+      .set('Authorization', `Bearer ${emp2Tok}`)
+      .set('Content-Type', 'image/jpeg')
+      .send(fakeJpeg)
+    expect(upload2.status).toBe(201)
+
+    // 7. Scoping: manager sees emp1 only, employee sees own only, admin sees all
+    const mgrList = await request(app)
+      .get('/api/screenshots')
+      .set('Authorization', `Bearer ${mgrTok}`)
+    expect(mgrList.status).toBe(200)
+    expect(mgrList.body.items.map((i: any) => i.id)).toEqual([ss1Id])
+
+    const emp1List = await request(app)
+      .get('/api/screenshots')
+      .set('Authorization', `Bearer ${emp1Tok}`)
+    expect(emp1List.body.items.map((i: any) => i.id)).toEqual([ss1Id])
+
+    const adminList = await request(app)
+      .get('/api/screenshots')
+      .set('Authorization', `Bearer ${adminTok}`)
+    expect(adminList.body.items).toHaveLength(2)
+
+    // 8. Signed URL scope + access log
+    const mgrUrlAllowed = await request(app)
+      .get(`/api/screenshots/${ss1Id}/url`)
+      .set('Authorization', `Bearer ${mgrTok}`)
+    expect(mgrUrlAllowed.status).toBe(200)
+    expect(mgrUrlAllowed.body.url).toContain('fake-storage.local/sign/')
+
+    const mgrUrlDenied = await request(app)
+      .get(`/api/screenshots/${ss2Id}/url`)
+      .set('Authorization', `Bearer ${mgrTok}`)
+    expect(mgrUrlDenied.status).toBe(403)
+
+    const logRes = await pool.query(
+      `SELECT action FROM screenshot_access_log WHERE screenshot_id = $1`,
+      [ss1Id]
+    )
+    expect(logRes.rows.map((r) => r.action)).toContain('url')
+
+    // 9. Delete: manager cannot delete emp1's screenshot; owner/admin can
+    const mgrDel = await request(app)
+      .delete(`/api/screenshots/${ss1Id}`)
+      .set('Authorization', `Bearer ${mgrTok}`)
+    expect(mgrDel.status).toBe(403)
+
+    const ownerDel = await request(app)
+      .delete(`/api/screenshots/${ss1Id}`)
+      .set('Authorization', `Bearer ${emp1Tok}`)
+    expect(ownerDel.status).toBe(200)
+    expect(fakeStorage.objects.size).toBe(1)
+
+    // 10. Purge removes only old rows
+    await pool.query(
+      `UPDATE screenshots SET captured_at = NOW() - INTERVAL '45 days' WHERE id = $1`,
+      [ss2Id]
+    )
+    const purgeRes = await purgeExpiredScreenshots(30)
+    expect(purgeRes.deletedCount).toBe(1)
+    expect(fakeStorage.objects.size).toBe(0)
+
+    // 11. Deactivation cascade removes remaining screenshots for user
+    const ss3Id = crypto.randomUUID()
+    await request(app)
+      .post(`/api/screenshots/${ss3Id}?entry_id=${emp2OpenEntry}&captured_at=${encodeURIComponent(nowIso)}`)
+      .set('Authorization', `Bearer ${emp2Tok}`)
+      .set('Content-Type', 'image/jpeg')
+      .send(fakeJpeg)
+    expect(fakeStorage.objects.size).toBe(1)
+
+    await request(app)
+      .patch(`/api/users/${emp2Id}`)
+      .set('Authorization', `Bearer ${adminTok}`)
+      .send({ is_active: false })
+    expect(fakeStorage.objects.size).toBe(0)
+
+    setScreenshotStorageForTest(null)
+  }, 45_000)
+
+  it('supports on-demand screenshot requests, 10-per-user cap (including concurrency), bulk delete, download/download-all, and request expiration', async () => {
+    const fakeStorage = new InMemoryScreenshotStorage()
+    setScreenshotStorageForTest(fakeStorage)
+    try {
+      const app = createApp()
+      const pool = getPool()!
+
+      const adminRes = await pool.query<{ id: string }>(
+        `INSERT INTO users (email, name, password_hash, role, must_change_password)
+         VALUES ('ss-req-admin@example.com', 'SS Req Admin', $1, 'admin', false) RETURNING id`,
+        [await hashPassword('ReqPass123!')]
+      )
+      const mgrRes = await pool.query<{ id: string }>(
+        `INSERT INTO users (email, name, password_hash, role, must_change_password)
+         VALUES ('ss-req-mgr@example.com', 'SS Req Mgr', $1, 'manager', false) RETURNING id`,
+        [await hashPassword('ReqPass123!')]
+      )
+      const emp1Res = await pool.query<{ id: string }>(
+        `INSERT INTO users (email, name, password_hash, role, must_change_password)
+         VALUES ('ss-req-emp1@example.com', 'SS Req Emp1', $1, 'employee', false) RETURNING id`,
+        [await hashPassword('ReqPass123!')]
+      )
+      const emp2Res = await pool.query<{ id: string }>(
+        `INSERT INTO users (email, name, password_hash, role, must_change_password)
+         VALUES ('ss-req-emp2@example.com', 'SS Req Emp2', $1, 'employee', false) RETURNING id`,
+        [await hashPassword('ReqPass123!')]
+      )
+      const adminId = adminRes.rows[0].id
+      const mgrId = mgrRes.rows[0].id
+      const emp1Id = emp1Res.rows[0].id
+      const emp2Id = emp2Res.rows[0].id
+
+      const projId = 'proj_ss_req'
+      await pool.query(`INSERT INTO projects (id, name, is_personal) VALUES ($1, 'SS Req Proj', false)`, [projId])
+      await pool.query(
+        `INSERT INTO project_members (project_id, user_id, role_in_project)
+         VALUES ($1, $2, 'manager'), ($1, $3, 'member')`,
+        [projId, mgrId, emp1Id]
+      )
+
+      const login = async (email: string): Promise<string> => {
+        const res = await request(app).post('/api/auth/login').send({ email, password: 'ReqPass123!' })
+        expect(res.status).toBe(200)
+        return res.body.access_token as string
+      }
+
+      const adminTok = await login('ss-req-admin@example.com')
+      const mgrTok = await login('ss-req-mgr@example.com')
+      const emp1Tok = await login('ss-req-emp1@example.com')
+      const emp2Tok = await login('ss-req-emp2@example.com')
+
+      // Open entry for emp1
+      const emp1EntryId = crypto.randomUUID()
+      const nowIso = new Date().toISOString()
+      await request(app)
+        .post('/api/sync/push')
+        .set('Authorization', `Bearer ${emp1Tok}`)
+        .send({
+          entries: [{
+            id: emp1EntryId,
+            project_id: projId,
+            started_at: new Date(Date.now() - 120_000).toISOString(),
+            ended_at: null,
+            duration_ms: null,
+            status: 'running',
+            updated_at: nowIso
+          }]
+        })
+
+      // 1. Manager cannot request for non-member (emp2); employee cannot request at all
+      const empReq = await request(app)
+        .post('/api/screenshots/requests')
+        .set('Authorization', `Bearer ${emp1Tok}`)
+        .send({ user_id: emp1Id })
+      expect(empReq.status).toBe(403)
+
+      const mgrNonMember = await request(app)
+        .post('/api/screenshots/requests')
+        .set('Authorization', `Bearer ${mgrTok}`)
+        .send({ user_id: emp2Id })
+      expect(mgrNonMember.status).toBe(403)
+
+      // 2. No request when disabled or without consent
+      const disabledReq = await request(app)
+        .post('/api/screenshots/requests')
+        .set('Authorization', `Bearer ${mgrTok}`)
+        .send({ user_id: emp1Id })
+      expect(disabledReq.status).toBe(403)
+      expect(disabledReq.body.error).toBe('disabled')
+
+      await request(app)
+        .put(`/api/admin/users/${emp1Id}/screenshot-settings`)
+        .set('Authorization', `Bearer ${adminTok}`)
+        .send({ enabled: true })
+
+      const noConsentReq = await request(app)
+        .post('/api/screenshots/requests')
+        .set('Authorization', `Bearer ${mgrTok}`)
+        .send({ user_id: emp1Id })
+      expect(noConsentReq.status).toBe(403)
+      expect(noConsentReq.body.error).toBe('consent_required')
+
+      await request(app)
+        .post('/api/screenshots/consent')
+        .set('Authorization', `Bearer ${emp1Tok}`)
+
+      // 3. Manager creates request for emp1, second call deduplicates, emp1 polls pending
+      const reqCreate1 = await request(app)
+        .post('/api/screenshots/requests')
+        .set('Authorization', `Bearer ${mgrTok}`)
+        .send({ user_id: emp1Id })
+      expect(reqCreate1.status).toBe(201)
+      const requestId1 = reqCreate1.body.request.id as string
+      expect(reqCreate1.body.request.status).toBe('pending')
+
+      const reqCreate2 = await request(app)
+        .post('/api/screenshots/requests')
+        .set('Authorization', `Bearer ${adminTok}`)
+        .send({ user_id: emp1Id })
+      expect(reqCreate2.status).toBe(200)
+      expect(reqCreate2.body.deduplicated).toBe(true)
+      expect(reqCreate2.body.request.id).toBe(requestId1)
+
+      const pendingEmp1 = await request(app)
+        .get('/api/screenshots/requests/pending')
+        .set('Authorization', `Bearer ${emp1Tok}`)
+      expect(pendingEmp1.status).toBe(200)
+      expect(pendingEmp1.body.requests.map((r: { id: string }) => r.id)).toEqual([requestId1])
+
+      const pendingEmp2 = await request(app)
+        .get('/api/screenshots/requests/pending')
+        .set('Authorization', `Bearer ${emp2Tok}`)
+      expect(pendingEmp2.status).toBe(200)
+      expect(pendingEmp2.body.requests).toEqual([])
+
+      // Request status polling: requester/admin allowed, non-member emp2 denied
+      const statusMgr = await request(app)
+        .get(`/api/screenshots/requests/${requestId1}`)
+        .set('Authorization', `Bearer ${mgrTok}`)
+      expect(statusMgr.status).toBe(200)
+      expect(statusMgr.body.request.status).toBe('pending')
+
+      const statusOther = await request(app)
+        .get(`/api/screenshots/requests/${requestId1}`)
+        .set('Authorization', `Bearer ${emp2Tok}`)
+      expect(statusOther.status).toBe(403)
+
+      // 4. Upload fulfilling requestId1
+      const fakeJpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46])
+      const shotIds: string[] = []
+      const firstShotId = crypto.randomUUID()
+      shotIds.push(firstShotId)
+      const up1 = await request(app)
+        .post(`/api/screenshots/${firstShotId}?entry_id=${emp1EntryId}&captured_at=${encodeURIComponent(new Date(Date.now() - 10_000).toISOString())}&request_id=${requestId1}`)
+        .set('Authorization', `Bearer ${emp1Tok}`)
+        .set('Content-Type', 'image/jpeg')
+        .send(fakeJpeg)
+      expect(up1.status).toBe(201)
+
+      const statusDone = await request(app)
+        .get(`/api/screenshots/requests/${requestId1}`)
+        .set('Authorization', `Bearer ${mgrTok}`)
+      expect(statusDone.status).toBe(200)
+      expect(statusDone.body.request.status).toBe('completed')
+      expect(statusDone.body.request.screenshot_id).toBe(firstShotId)
+
+      // 5. Upload 7 more screenshots (total 8), then create pending request, then upload 9th, then 2 concurrent uploads at 9/10
+      for (let i = 0; i < 7; i += 1) {
+        const sid = crypto.randomUUID()
+        shotIds.push(sid)
+        const r = await request(app)
+          .post(`/api/screenshots/${sid}?entry_id=${emp1EntryId}&captured_at=${encodeURIComponent(new Date(Date.now() - (9 - i) * 1000).toISOString())}`)
+          .set('Authorization', `Bearer ${emp1Tok}`)
+          .set('Content-Type', 'image/jpeg')
+          .send(fakeJpeg)
+        expect(r.status).toBe(201)
+      }
+
+      // Create pending request while at 8/10
+      const reqCapRes = await request(app)
+        .post('/api/screenshots/requests')
+        .set('Authorization', `Bearer ${adminTok}`)
+        .send({ user_id: emp1Id })
+      expect(reqCapRes.status).toBe(201)
+      const reqCapId = reqCapRes.body.request.id as string
+
+      // Upload 9th screenshot
+      const ninthId = crypto.randomUUID()
+      shotIds.push(ninthId)
+      const up9 = await request(app)
+        .post(`/api/screenshots/${ninthId}?entry_id=${emp1EntryId}&captured_at=${encodeURIComponent(new Date().toISOString())}`)
+        .set('Authorization', `Bearer ${emp1Tok}`)
+        .set('Content-Type', 'image/jpeg')
+        .send(fakeJpeg)
+      expect(up9.status).toBe(201)
+
+      // At 9/10: fire two concurrent uploads; only one can succeed, the other gets 409 LIMIT_REACHED
+      const concIdA = crypto.randomUUID()
+      const concIdB = crypto.randomUUID()
+      const [concResA, concResB] = await Promise.all([
+        request(app)
+          .post(`/api/screenshots/${concIdA}?entry_id=${emp1EntryId}&captured_at=${encodeURIComponent(new Date().toISOString())}`)
+          .set('Authorization', `Bearer ${emp1Tok}`)
+          .set('Content-Type', 'image/jpeg')
+          .send(fakeJpeg),
+        request(app)
+          .post(`/api/screenshots/${concIdB}?entry_id=${emp1EntryId}&captured_at=${encodeURIComponent(new Date().toISOString())}`)
+          .set('Authorization', `Bearer ${emp1Tok}`)
+          .set('Content-Type', 'image/jpeg')
+          .send(fakeJpeg)
+      ])
+      const statuses = [concResA.status, concResB.status].sort((a, b) => a - b)
+      expect(statuses).toEqual([201, 409])
+      const rejected = concResA.status === 409 ? concResA : concResB
+      expect(rejected.body.code).toBe('LIMIT_REACHED')
+      expect(rejected.body.count).toBe(10)
+      expect(rejected.body.max).toBe(10)
+      expect(fakeStorage.objects.size).toBe(10)
+      const winnerId = concResA.status === 201 ? concIdA : concIdB
+      shotIds.push(winnerId)
+
+      // Now at 10/10, fulfilling reqCapId fails with LIMIT_REACHED and marks request failed
+      const reqFailUpload = await request(app)
+        .post(`/api/screenshots/${crypto.randomUUID()}?entry_id=${emp1EntryId}&captured_at=${encodeURIComponent(new Date().toISOString())}&request_id=${reqCapId}`)
+        .set('Authorization', `Bearer ${emp1Tok}`)
+        .set('Content-Type', 'image/jpeg')
+        .send(fakeJpeg)
+      expect(reqFailUpload.status).toBe(409)
+      expect(reqFailUpload.body.code).toBe('LIMIT_REACHED')
+      expect(fakeStorage.objects.size).toBe(10)
+
+      const failedReqStatus = await request(app)
+        .get(`/api/screenshots/requests/${reqCapId}`)
+        .set('Authorization', `Bearer ${adminTok}`)
+      expect(failedReqStatus.status).toBe(200)
+      expect(failedReqStatus.body.request.status).toBe('failed')
+      expect(failedReqStatus.body.request.failure_reason).toBe('LIMIT_REACHED')
+
+      // 6. Download and download-all are role-scoped and logged
+      const dlMgr = await request(app)
+        .get(`/api/screenshots/${firstShotId}/download`)
+        .set('Authorization', `Bearer ${mgrTok}`)
+      expect(dlMgr.status).toBe(200)
+      expect(dlMgr.body.filename).toMatch(/^ss-req-emp1_\d{4}-\d{2}-\d{2}_\d{2}-\d{2}\.jpg$/)
+      expect(dlMgr.body.url).toContain('download=')
+
+      const dlOther = await request(app)
+        .get(`/api/screenshots/${firstShotId}/download`)
+        .set('Authorization', `Bearer ${emp2Tok}`)
+      expect(dlOther.status).toBe(403)
+
+      const dlAllMgr = await request(app)
+        .get(`/api/screenshots/download-all?user_id=${emp1Id}`)
+        .set('Authorization', `Bearer ${mgrTok}`)
+      expect(dlAllMgr.status).toBe(200)
+      expect(dlAllMgr.body.items).toHaveLength(10)
+      expect(dlAllMgr.body.items[0].signed_url).toContain('download=')
+
+      const dlAllEmp2 = await request(app)
+        .get(`/api/screenshots/download-all?user_id=${emp1Id}`)
+        .set('Authorization', `Bearer ${emp2Tok}`)
+      expect(dlAllEmp2.status).toBe(403)
+
+      // 7. Single delete frees cap; bulk delete (ids and oldest) respects permissions and audits
+      const delOne = await request(app)
+        .delete(`/api/screenshots/${firstShotId}`)
+        .set('Authorization', `Bearer ${emp1Tok}`)
+      expect(delOne.status).toBe(200)
+      expect(fakeStorage.objects.size).toBe(9)
+
+      const upAfterDelete = await request(app)
+        .post(`/api/screenshots/${crypto.randomUUID()}?entry_id=${emp1EntryId}&captured_at=${encodeURIComponent(new Date().toISOString())}`)
+        .set('Authorization', `Bearer ${emp1Tok}`)
+        .set('Content-Type', 'image/jpeg')
+        .send(fakeJpeg)
+      expect(upAfterDelete.status).toBe(201)
+      expect(fakeStorage.objects.size).toBe(10)
+
+      const mgrBulkDel = await request(app)
+        .delete(`/api/screenshots?user_id=${emp1Id}&oldest=2`)
+        .set('Authorization', `Bearer ${mgrTok}`)
+      expect(mgrBulkDel.status).toBe(403)
+
+      const bulkOldest = await request(app)
+        .delete(`/api/screenshots?user_id=${emp1Id}&oldest=2`)
+        .set('Authorization', `Bearer ${adminTok}`)
+      expect(bulkOldest.status).toBe(200)
+      expect(bulkOldest.body.deleted_count).toBe(2)
+      expect(fakeStorage.objects.size).toBe(8)
+
+      const bulkByIds = await request(app)
+        .delete(`/api/screenshots?user_id=${emp1Id}&ids=${ninthId},${winnerId}`)
+        .set('Authorization', `Bearer ${emp1Tok}`)
+      expect(bulkByIds.status).toBe(200)
+      expect(bulkByIds.body.deleted_count).toBe(2)
+      expect(fakeStorage.objects.size).toBe(6)
+
+      // 8. Expired request transitions to 'expired' on read
+      const expReqRes = await request(app)
+        .post('/api/screenshots/requests')
+        .set('Authorization', `Bearer ${adminTok}`)
+        .send({ user_id: emp1Id })
+      expect(expReqRes.status).toBe(201)
+      const expReqId = expReqRes.body.request.id as string
+
+      await pool.query(
+        `UPDATE screenshot_requests SET expires_at = NOW() - INTERVAL '10 seconds' WHERE id = $1`,
+        [expReqId]
+      )
+      const pendingAfterExp = await request(app)
+        .get('/api/screenshots/requests/pending')
+        .set('Authorization', `Bearer ${emp1Tok}`)
+      expect(pendingAfterExp.status).toBe(200)
+      expect(pendingAfterExp.body.requests).toEqual([])
+
+      const expStatus = await request(app)
+        .get(`/api/screenshots/requests/${expReqId}`)
+        .set('Authorization', `Bearer ${adminTok}`)
+      expect(expStatus.status).toBe(200)
+      expect(expStatus.body.request.status).toBe('expired')
+
+      // Audit actions recorded
+      const auditRes = await pool.query<{ action: string }>(
+        `SELECT DISTINCT action FROM screenshot_access_log WHERE viewer_user_id IN ($1, $2, $3)`,
+        [adminId, mgrId, emp1Id]
+      )
+      const actions = new Set(auditRes.rows.map((r) => r.action))
+      expect(actions.has('request')).toBe(true)
+      expect(actions.has('download')).toBe(true)
+      expect(actions.has('download_all')).toBe(true)
+      expect(actions.has('delete')).toBe(true)
+    } finally {
+      setScreenshotStorageForTest(null)
+    }
+  }, 45_000)
+
+  it('includes open-entry input buckets, avoids double counting on stop, respects manager scoping, and supports IANA tz (+05:30)', async () => {
+    const app = createApp()
+    const pool = getPool()!
+    const adminEmail = `open-inputs-admin-${Date.now()}@example.com`
+    const adminPassword = 'TempPassword123!'
+    const adminHash = await hashPassword(adminPassword)
+    await pool.query(
+      `INSERT INTO users (email, name, password_hash, role, must_change_password)
+       VALUES ($1, 'Reports Admin', $2, 'admin', false)`,
+      [adminEmail, adminHash]
+    )
+
+    const adminLogin = await request(app)
+      .post('/api/auth/login')
+      .send({
+        email: adminEmail,
+        password: adminPassword,
+        device: { name: 'Reports Admin PC', platform: 'win32' }
+      })
+    expect(adminLogin.status).toBe(200)
+    const adminTok = adminLogin.body.access_token
+
+    const empRes = await request(app)
+      .post('/api/users')
+      .set('Authorization', `Bearer ${adminTok}`)
+      .send({
+        email: `open-inputs-emp-${Date.now()}@example.com`,
+        name: 'Open Inputs Emp',
+        role: 'employee',
+        temporary_password: 'TempPassword123!'
+      })
+    expect(empRes.status).toBe(201)
+    const empId = empRes.body.user.id
+
+    const otherEmpRes = await request(app)
+      .post('/api/users')
+      .set('Authorization', `Bearer ${adminTok}`)
+      .send({
+        email: `open-inputs-other-${Date.now()}@example.com`,
+        name: 'Other Scoped Emp',
+        role: 'employee',
+        temporary_password: 'TempPassword123!'
+      })
+    expect(otherEmpRes.status).toBe(201)
+    const otherEmpId = otherEmpRes.body.user.id
+
+    const mgrRes = await request(app)
+      .post('/api/users')
+      .set('Authorization', `Bearer ${adminTok}`)
+      .send({
+        email: `open-inputs-mgr-${Date.now()}@example.com`,
+        name: 'Scoped Manager',
+        role: 'manager',
+        temporary_password: 'TempPassword123!'
+      })
+    expect(mgrRes.status).toBe(201)
+    const mgrId = mgrRes.body.user.id
+
+    // Clear must_change_password for test logins
+    await pool.query('UPDATE users SET must_change_password = false WHERE id = ANY($1::uuid[])', [
+      [empId, otherEmpId, mgrId]
+    ])
+
+    const [empLogin, otherLogin, mgrLogin] = await Promise.all([
+      request(app)
+        .post('/api/auth/login')
+        .send({
+          email: empRes.body.user.email,
+          password: 'TempPassword123!',
+          device: { name: 'Emp PC' }
+        }),
+      request(app)
+        .post('/api/auth/login')
+        .send({
+          email: otherEmpRes.body.user.email,
+          password: 'TempPassword123!',
+          device: { name: 'Other PC' }
+        }),
+      request(app)
+        .post('/api/auth/login')
+        .send({
+          email: mgrRes.body.user.email,
+          password: 'TempPassword123!',
+          device: { name: 'Mgr PC' }
+        })
+    ])
+
+    const empTok = empLogin.body.access_token
+    const otherTok = otherLogin.body.access_token
+    const mgrTok = mgrLogin.body.access_token
+
+    const projRes = await request(app)
+      .post('/api/projects')
+      .set('Authorization', `Bearer ${adminTok}`)
+      .send({ name: `Managed Report Proj ${Date.now()}` })
+    expect(projRes.status).toBe(201)
+    const managedProjId = projRes.body.project.id
+
+    await request(app)
+      .post(`/api/projects/${managedProjId}/members`)
+      .set('Authorization', `Bearer ${adminTok}`)
+      .send({ user_id: mgrId, role_in_project: 'manager' })
+    await request(app)
+      .post(`/api/projects/${managedProjId}/members`)
+      .set('Authorization', `Bearer ${adminTok}`)
+      .send({ user_id: empId, role_in_project: 'member' })
+
+    // (a) Open entry started before today's UTC start (overlap rule) with input buckets
+    const openEntryId = crypto.randomUUID()
+    const bucket1Id = crypto.randomUUID()
+    const bucket1Start = new Date().toISOString()
+    const yesterdayIso = new Date(Date.now() - 25 * 3600_000).toISOString()
+    const todayIso = new Date().toISOString().slice(0, 10)
+
+    const pushOpen = await request(app)
+      .post('/api/sync/push')
+      .set('Authorization', `Bearer ${empTok}`)
+      .send({
+        entries: [
+          {
+            id: openEntryId,
+            project_id: managedProjId,
+            started_at: yesterdayIso,
+            ended_at: null,
+            duration_ms: 0,
+            status: 'running',
+            updated_at: bucket1Start,
+            activity_segments: []
+          }
+        ],
+        input_buckets: [
+          {
+            id: bucket1Id,
+            entry_id: openEntryId,
+            bucket_start: bucket1Start,
+            key_count: 42,
+            click_count: 15,
+            mouse_active_seconds: 20
+          }
+        ]
+      })
+    expect(pushOpen.status).toBe(200)
+
+    // Unmanaged entry for otherEmpId (should NOT appear in manager's report)
+    const otherEntryId = crypto.randomUUID()
+    await request(app)
+      .post('/api/sync/push')
+      .set('Authorization', `Bearer ${otherTok}`)
+      .send({
+        entries: [
+          {
+            id: otherEntryId,
+            project_id: `personal_${otherEmpId}`,
+            started_at: new Date().toISOString(),
+            ended_at: null,
+            duration_ms: 0,
+            status: 'running',
+            updated_at: new Date().toISOString(),
+            activity_segments: []
+          }
+        ],
+        input_buckets: [
+          {
+            id: crypto.randomUUID(),
+            entry_id: otherEntryId,
+            bucket_start: new Date().toISOString(),
+            key_count: 99,
+            click_count: 88,
+            mouse_active_seconds: 77
+          }
+        ]
+      })
+
+    const byUserOpen = await request(app)
+      .get(`/api/reports/by-user?from=${todayIso}&to=${todayIso}&user_id=${empId}`)
+      .set('Authorization', `Bearer ${adminTok}`)
+    expect(byUserOpen.status).toBe(200)
+    expect(byUserOpen.body.items).toHaveLength(1)
+    expect(byUserOpen.body.items[0].entry_count).toBe(0)
+    expect(byUserOpen.body.items[0].total_duration_ms).toBe(0)
+    expect(byUserOpen.body.items[0].input_totals).toEqual({
+      key_count: 42,
+      click_count: 15,
+      mouse_active_seconds: 20
+    })
+
+    const summaryOpen = await request(app)
+      .get(`/api/reports/summary?from=${todayIso}&to=${todayIso}&user_id=${empId}`)
+      .set('Authorization', `Bearer ${adminTok}`)
+    expect(summaryOpen.status).toBe(200)
+    expect(summaryOpen.body.totals.entry_count).toBe(0)
+    expect(summaryOpen.body.totals.total_duration_ms).toBe(0)
+    expect(summaryOpen.body.totals.input_totals).toEqual({
+      key_count: 42,
+      click_count: 15,
+      mouse_active_seconds: 20
+    })
+
+    // (b) & (c) Stop the open entry and re-push same bucket + verify no double counting
+    const stoppedEndIso = new Date().toISOString()
+    const from2DaysAgo = new Date(Date.now() - 48 * 3600_000).toISOString().slice(0, 10)
+    await request(app)
+      .post('/api/sync/push')
+      .set('Authorization', `Bearer ${empTok}`)
+      .send({
+        entries: [
+          {
+            id: openEntryId,
+            project_id: managedProjId,
+            started_at: yesterdayIso,
+            ended_at: stoppedEndIso,
+            duration_ms: 60_000,
+            status: 'stopped',
+            updated_at: stoppedEndIso,
+            activity_segments: []
+          }
+        ],
+        input_buckets: [
+          {
+            id: bucket1Id,
+            entry_id: openEntryId,
+            bucket_start: bucket1Start,
+            key_count: 42,
+            click_count: 15,
+            mouse_active_seconds: 20
+          }
+        ]
+      })
+
+    const byUserClosed = await request(app)
+      .get(`/api/reports/by-user?from=${from2DaysAgo}&to=${todayIso}&user_id=${empId}`)
+      .set('Authorization', `Bearer ${adminTok}`)
+    expect(byUserClosed.status).toBe(200)
+    expect(byUserClosed.body.items[0].entry_count).toBe(1)
+    expect(byUserClosed.body.items[0].total_duration_ms).toBe(60_000)
+    expect(byUserClosed.body.items[0].input_totals).toEqual({
+      key_count: 42,
+      click_count: 15,
+      mouse_active_seconds: 20
+    })
+
+    // (d) Manager scoping unchanged (sees empId on managedProjId, not otherEmpId)
+    const mgrByUser = await request(app)
+      .get(`/api/reports/by-user?from=${from2DaysAgo}&to=${todayIso}`)
+      .set('Authorization', `Bearer ${mgrTok}`)
+    expect(mgrByUser.status).toBe(200)
+    const mgrUserIds = mgrByUser.body.items.map((i: any) => i.user_id)
+    expect(mgrUserIds).toContain(empId)
+    expect(mgrUserIds).not.toContain(otherEmpId)
+
+    // (e) +05:30 timezone test: entry at 2026-11-29T19:30:00.000Z is 2026-11-30 01:00 IST
+    const istEntryId = crypto.randomUUID()
+    await request(app)
+      .post('/api/sync/push')
+      .set('Authorization', `Bearer ${empTok}`)
+      .send({
+        entries: [
+          {
+            id: istEntryId,
+            project_id: managedProjId,
+            started_at: '2026-11-29T19:30:00.000Z',
+            ended_at: '2026-11-29T19:45:00.000Z',
+            duration_ms: 900_000,
+            status: 'stopped',
+            updated_at: '2026-11-29T19:45:00.000Z',
+            activity_segments: []
+          }
+        ]
+      })
+
+    const istRes = await request(app)
+      .get(`/api/reports/by-user?from=2026-11-30&to=2026-11-30&tz=Asia%2FKolkata&user_id=${empId}`)
+      .set('Authorization', `Bearer ${adminTok}`)
+    expect(istRes.status).toBe(200)
+    expect(istRes.body.items).toHaveLength(1)
+    expect(istRes.body.items[0].total_duration_ms).toBe(900_000)
+
+    const utcRes = await request(app)
+      .get(`/api/reports/by-user?from=2026-11-30&to=2026-11-30&tz=UTC&user_id=${empId}`)
+      .set('Authorization', `Bearer ${adminTok}`)
+    expect(utcRes.status).toBe(200)
+    expect(utcRes.body.items).toHaveLength(0)
+  }, 30_000)
 })

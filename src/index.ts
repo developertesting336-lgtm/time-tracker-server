@@ -5,6 +5,7 @@ import dotenv from 'dotenv'
 import { createApp } from './app.js'
 import { initDb } from './db.js'
 import { getTrustProxySetting, validateAuthConfig } from './config.js'
+import { validateScreenshotStorageConfig } from './services/screenshotStorage.js'
 import { logError, logInfo } from './utils/logger.js'
 
 dotenv.config()
@@ -24,6 +25,7 @@ async function startServer(): Promise<void> {
   validateAuthConfig()
   const trustProxy = getTrustProxySetting()
   logInfo('server', `Configured Express trust proxy = ${String(trustProxy)}`)
+  validateScreenshotStorageConfig()
   await initDb()
 
   const app = createApp()

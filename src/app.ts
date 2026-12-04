@@ -3,16 +3,17 @@
 
 import express, { Express } from 'express'
 import cors from 'cors'
+import { getTrustProxySetting, getWebOrigins, isSuperAdminEnabled } from './config.js'
 import { authRouter } from './routes/authRoutes.js'
+import { webAuthRouter } from './routes/webAuthRoutes.js'
+import { reportsRouter } from './routes/reportsRoutes.js'
 import { syncRouter } from './routes/syncRoutes.js'
 import { entriesRouter } from './routes/entriesRoutes.js'
 import { projectsRouter } from './routes/projectsRoutes.js'
 import { usersRouter } from './routes/usersRoutes.js'
 import { screenshotsRouter } from './routes/screenshotsRoutes.js'
-import { reportsRouter } from './routes/reportsRoutes.js'
 import { adminsRouter } from './routes/adminsRoutes.js'
 import { superAdminRouter } from './routes/superAdminRoutes.js'
-import { getTrustProxySetting, isSuperAdminEnabled } from './config.js'
 import { isUsingMemoryFallback } from './db.js'
 import {
   globalErrorHandler,
@@ -25,7 +26,20 @@ export function createApp(): Express {
   app.set('trust proxy', getTrustProxySetting())
 
   app.use(requestLogger)
-  app.use(cors())
+  app.use(
+    cors({
+      origin: (origin, callback) => {
+        // Desktop / non-browser requests omit Origin
+        if (!origin) {
+          callback(null, true)
+          return
+        }
+        const allowedOrigins = getWebOrigins()
+        callback(null, allowedOrigins.includes(origin))
+      },
+      credentials: true
+    })
+  )
   app.use(express.json({ limit: '10mb' }))
 
   // Health check endpoint
@@ -40,12 +54,13 @@ export function createApp(): Express {
 
   // Mount API routers
   app.use('/api/auth', authRouter)
+  app.use('/api/web-auth', webAuthRouter)
+  app.use('/api/reports', reportsRouter)
   app.use('/api/sync', syncRouter)
   app.use('/api', entriesRouter)
   app.use('/api', projectsRouter)
   app.use('/api', screenshotsRouter)
   app.use('/api', usersRouter)
-  app.use('/api/reports', reportsRouter)
   if (isSuperAdminEnabled()) {
     app.use('/api/admins', adminsRouter)
     app.use('/api/super-admin', superAdminRouter)
