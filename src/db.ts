@@ -869,7 +869,7 @@ export async function createUser(input: {
   name: string
   passwordHash: string | null
   usesDefaultPassword?: boolean
-  role: 'super_admin' | 'admin' | 'manager' | 'employee'
+  role: 'super_admin' | 'admin' | 'manager' | 'user'
   mustChangePassword?: boolean
   adminId?: string | null
   scopeMode?: 'all' | 'assigned'
@@ -959,7 +959,7 @@ export async function listUsers(options?: { excludeSuperAdmin?: boolean }): Prom
 
 export async function updateUser(
   userId: string,
-  updates: { name?: string; role?: 'admin' | 'manager' | 'employee'; is_active?: boolean }
+  updates: { name?: string; role?: 'admin' | 'manager' | 'user'; is_active?: boolean }
 ): Promise<PublicUserRecord | null> {
   if (useMemoryFallback || !pool) {
     const existing = memUsers.get(userId)

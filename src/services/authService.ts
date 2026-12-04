@@ -87,12 +87,15 @@ export function verifyAccessToken(token: string): AccessTokenClaims | null {
     ) {
       return null
     }
-    if (!['super_admin', 'admin', 'manager', 'employee'].includes(decoded.role)) {
+    // TODO(remove-after-release): remove 'employee' -> 'user' compatibility alias
+    if (!['super_admin', 'admin', 'manager', 'user', 'employee'].includes(decoded.role)) {
       return null
     }
+    const normalizedRole: UserRole =
+      decoded.role === 'employee' ? 'user' : (decoded.role as UserRole)
     return {
       sub: decoded.sub,
-      role: decoded.role as UserRole,
+      role: normalizedRole,
       did: decoded.did
     }
   } catch {

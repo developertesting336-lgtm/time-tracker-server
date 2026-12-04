@@ -54,7 +54,13 @@ const ChangeSelfPasswordSchema = z.object({
 
 const ListUsersQuerySchema = z.object({
   search: z.string().trim().max(120).optional(),
-  role: z.enum(['super_admin', 'admin', 'manager', 'employee']).optional(),
+  // TODO(remove-after-release): remove 'employee' -> 'user' compatibility alias
+  role: z
+    .enum(['super_admin', 'admin', 'manager', 'user', 'employee'])
+    .transform((r): 'super_admin' | 'admin' | 'manager' | 'user' =>
+      r === 'employee' ? 'user' : r
+    )
+    .optional(),
   status: z.enum(['active', 'blocked']).optional(),
   admin_id: UuidSchema.optional(),
   unassigned: z
@@ -73,7 +79,11 @@ const ListUsersQuerySchema = z.object({
 const UpdatePlatformUserSchema = z
   .object({
     name: z.string().trim().min(1, 'Name cannot be empty').max(120).optional(),
-    role: z.enum(['admin', 'manager', 'employee']).optional(),
+    // TODO(remove-after-release): remove 'employee' -> 'user' compatibility alias
+    role: z
+      .enum(['admin', 'manager', 'user', 'employee'])
+      .transform((r): 'admin' | 'manager' | 'user' => (r === 'employee' ? 'user' : r))
+      .optional(),
     is_active: z.boolean().optional(),
     admin_id: UuidSchema.nullable().optional(),
     password: z.string().min(12, 'Password must be at least 12 characters').max(128).optional()

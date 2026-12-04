@@ -325,7 +325,7 @@ export async function canViewScreenshot(
   viewerScopeMode: AdminScopeMode = 'all'
 ): Promise<boolean> {
   if (viewerRole === 'super_admin') return true
-  if (viewerRole === 'employee') return viewerId === targetUserId
+  if (viewerRole === 'user') return viewerId === targetUserId
   if (viewerScopeMode === 'assigned') {
     const inAssignedScope = await canAccessUserInAssignedScope(
       viewerId,
@@ -385,7 +385,7 @@ export async function listScreenshots(filter: {
     conditions.push(`s.user_id = $${params.length}`)
   }
 
-  if (filter.viewerRole === 'employee') {
+  if (filter.viewerRole === 'user') {
     params.push(filter.viewerId)
     conditions.push(`s.user_id = $${params.length}`)
   } else if (filter.viewerRole === 'manager') {

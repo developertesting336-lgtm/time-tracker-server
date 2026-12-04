@@ -83,9 +83,9 @@ describe('Phase 1 real-route login, blocked-account & RLS regressions', () => {
     await pool?.end()
   })
 
-  it('logs in through real POST /api/auth/login as employee, manager, and admin with exact 200 shape', async () => {
+  it('logs in through real POST /api/auth/login as user, manager, and admin with exact 200 shape', async () => {
     const passwordHash = await hashPassword(password)
-    const roles = ['employee', 'manager', 'admin'] as const
+    const roles = ['user', 'manager', 'admin'] as const
     const suffix = Date.now()
 
     for (const role of roles) {
@@ -137,7 +137,7 @@ describe('Phase 1 real-route login, blocked-account & RLS regressions', () => {
       email,
       name: 'Blocked User',
       passwordHash,
-      role: 'employee',
+      role: 'user',
       mustChangePassword: false
     })
     createdUserIds.push(user.id)

@@ -90,9 +90,9 @@ describe('Phase 2 Super Admin unit tests (mocked)', () => {
     expect(res2.status).toBe(404)
   })
 
-  it('enforces exact super_admin role (admin, manager, employee get 403)', async () => {
+  it('enforces exact super_admin role (admin, manager, user get 403)', async () => {
     const app = createApp()
-    for (const role of ['admin', 'manager', 'employee'] as const) {
+    for (const role of ['admin', 'manager', 'user'] as const) {
       currentAuthUser = { ...currentAuthUser, role }
       const { token } = signAccessToken({
         sub: currentAuthUser.id,

@@ -307,7 +307,7 @@ describe('PostgreSQL Migrations (real Postgres)', () => {
     const userRes = await pool.query<{ id: string }>(
       `INSERT INTO users (email, name, password_hash, role, must_change_password)
        VALUES ($1, $2, $3, $4, $5) RETURNING id`,
-      ['worker@test.local', 'Worker One', pwHash, 'employee', true]
+      ['worker@test.local', 'Worker One', pwHash, 'user', true]
     )
     const userId = userRes.rows[0].id
 
@@ -431,7 +431,7 @@ describe('PostgreSQL Migrations (real Postgres)', () => {
         'emp1@test.local',
         'Employee One',
         pwHash,
-        'employee',
+        'user',
         'admin1@test.local',
         'Admin One',
         pwHash,
@@ -551,7 +551,7 @@ describe('PostgreSQL Migrations (real Postgres)', () => {
     const selfDemote = await request(app)
       .patch(`/api/users/${adminLogin.body.user.id}`)
       .set('Authorization', `Bearer ${adminLogin.body.access_token}`)
-      .send({ role: 'employee' })
+      .send({ role: 'user' })
     expect(selfDemote.status).toBe(400)
 
     const selfDeactivate = await request(app)
@@ -567,7 +567,7 @@ describe('PostgreSQL Migrations (real Postgres)', () => {
       .send({
         email: 'newbie@test.local',
         name: 'Newbie',
-        role: 'employee',
+        role: 'user',
         temporary_password: 'Temp-Password-12345!'
       })
     expect(createdRes.status).toBe(201)
@@ -978,7 +978,7 @@ describe('PostgreSQL Migrations (real Postgres)', () => {
 
     await pool.query(
       `INSERT INTO users (email, name, password_hash, role, must_change_password)
-       VALUES ($1, 'Emp One', $3, 'employee', false), ($2, 'Emp Two', $3, 'employee', false)`,
+       VALUES ($1, 'Emp One', $3, 'user', false), ($2, 'Emp Two', $3, 'user', false)`,
       [emp1Email, emp2Email, hash]
     )
 

@@ -10,7 +10,7 @@ import type { UserRole } from '../src/types.js'
 const DEV_USERS: Array<{ email: string; name: string; role: UserRole }> = [
   { email: 'admin@test.local', name: 'Dev Admin', role: 'admin' },
   { email: 'manager@test.local', name: 'Dev Manager', role: 'manager' },
-  { email: 'employee@test.local', name: 'Dev Employee', role: 'employee' }
+  { email: 'employee@test.local', name: 'Dev User', role: 'user' }
 ]
 
 export async function seedDevUsers(seedPassword: string | undefined): Promise<void> {

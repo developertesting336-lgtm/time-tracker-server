@@ -76,12 +76,15 @@ export const SyncPushSchema = z.object({
 
 export type SyncPushInput = z.infer<typeof SyncPushSchema>
 
-export type UserRole = 'super_admin' | 'admin' | 'manager' | 'employee'
+export type UserRole = 'super_admin' | 'admin' | 'manager' | 'user'
 export type UserStatus = 'active' | 'blocked'
 export type AdminScopeMode = 'all' | 'assigned'
 
 // Existing /api/users create/update schema intentionally excludes 'super_admin'
-export const UserRoleSchema = z.enum(['admin', 'manager', 'employee'])
+// TODO(remove-after-release): remove 'employee' -> 'user' compatibility alias
+export const UserRoleSchema = z
+  .enum(['admin', 'manager', 'user', 'employee'])
+  .transform((r): 'admin' | 'manager' | 'user' => (r === 'employee' ? 'user' : r))
 
 export const LoginSchema = z.object({
   email: z.string().email('Valid email is required'),

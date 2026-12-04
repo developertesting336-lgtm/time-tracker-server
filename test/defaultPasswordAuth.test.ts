@@ -179,7 +179,7 @@ describe('Default password & removed forced change Postgres integration tests', 
     const blankRes = await request(app)
       .post('/api/users')
       .set('Authorization', `Bearer ${adminToken}`)
-      .send({ email: `blank-noset-${Date.now()}@example.com`, name: 'No Default', role: 'employee' })
+      .send({ email: `blank-noset-${Date.now()}@example.com`, name: 'No Default', role: 'user' })
     expect(blankRes.status).toBe(400)
     expect(blankRes.body.error).toBe("The default password isn't set. Ask the Super Admin to set it.")
 
@@ -202,8 +202,25 @@ describe('Default password & removed forced change Postgres integration tests', 
     await expect(
       pool.query(
         `INSERT INTO users (email, name, password_hash, uses_default_password, role)
-         VALUES ($1, 'Bad Null', NULL, false, 'employee')`,
+         VALUES ($1, 'Bad Manager', NULL, true, 'manager')`,
+        [`bad-chk-mgr-${Date.now()}@example.com`]
+      )
+    ).rejects.toThrow()
+
+    await expect(
+      pool.query(
+        `INSERT INTO users (email, name, password_hash, uses_default_password, role)
+         VALUES ($1, 'Bad Null', NULL, false, 'user')`,
         [`bad-chk-2-${Date.now()}@example.com`]
+      )
+    ).rejects.toThrow()
+
+    // DB CHECK constraint rejects legacy role='employee' after v11
+    await expect(
+      pool.query(
+        `INSERT INTO users (email, name, password_hash, uses_default_password, role)
+         VALUES ($1, 'Bad Legacy Role', $2, false, 'employee')`,
+        [`bad-chk-emp-${Date.now()}@example.com`, await hashPassword(customPassword)]
       )
     ).rejects.toThrow()
   }, 30_000)
@@ -256,7 +273,7 @@ describe('Default password & removed forced change Postgres integration tests', 
     const createBlank = await request(app)
       .post('/api/users')
       .set('Authorization', `Bearer ${adminToken}`)
-      .send({ email: empBlankEmail, name: 'Blank Emp', role: 'employee', temporary_password: '' })
+      .send({ email: empBlankEmail, name: 'Blank Emp', role: 'user', temporary_password: '' })
     expect(createBlank.status).toBe(201)
     expect(createBlank.body.user.uses_default_password).toBe(true)
     expect(JSON.stringify(createBlank.body)).not.toContain(defaultPassword1)
@@ -291,7 +308,7 @@ describe('Default password & removed forced change Postgres integration tests', 
       .send({
         email: empCustomEmail,
         name: 'Custom Emp',
-        role: 'employee',
+        role: 'user',
         temporary_password: customPassword
       })
     expect(createCustom.status).toBe(201)
@@ -419,7 +436,7 @@ describe('Default password & removed forced change Postgres integration tests', 
       .send({
         email: `emp-iso-${Date.now()}@example.com`,
         name: 'Iso Emp',
-        role: 'employee',
+        role: 'user',
         temporary_password: customPassword
       })
     expect(empRes.status).toBe(201)
@@ -434,7 +451,7 @@ describe('Default password & removed forced change Postgres integration tests', 
     const selfDemote = await request(app)
       .patch(`/api/users/${adminId}`)
       .set('Authorization', `Bearer ${adminToken}`)
-      .send({ role: 'employee' })
+      .send({ role: 'user' })
     expect(selfDemote.status).toBe(400)
 
     const selfDeactivate = await request(app)
@@ -479,5 +496,55 @@ describe('Default password & removed forced change Postgres integration tests', 
       .send({ name: 'Iso Emp Edited' })
     expect(editEmp.status).toBe(200)
     expect(editEmp.body.user.name).toBe('Iso Emp Edited')
+  }, 30_000)
+
+  it('supports transition compatibility: input role="employee" saves as "user" and legacy "employee" JWT resolves as "user"', async () => {
+    const app = createApp()
+    const pool = getPool()!
+
+    const compatCreate = await request(app)
+      .post('/api/users')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({
+        email: `compat-create-${Date.now()}@example.com`,
+        name: 'Compat User',
+        role: 'employee',
+        temporary_password: customPassword
+      })
+    expect(compatCreate.status).toBe(201)
+    expect(compatCreate.body.user.role).toBe('user')
+    const compatId = compatCreate.body.user.id
+    createdUserIds.push(compatId)
+
+    const compatPatch = await request(app)
+      .patch(`/api/users/${compatId}`)
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ role: 'employee' })
+    expect(compatPatch.status).toBe(200)
+    expect(compatPatch.body.user.role).toBe('user')
+
+    // Legacy access token with role='employee' still authenticates and resolves as 'user'
+    const devRes = await pool.query<{ id: string }>(
+      `INSERT INTO devices (device_name, platform, hostname, token_hash, user_id)
+       VALUES ('compat-dev', 'win32', 'compat-host', $1, $2)
+       RETURNING id`,
+      [`compat-hash-${Date.now()}`, compatId]
+    )
+    const { signAccessToken } = await import('../src/services/authService.js')
+    const legacyToken = signAccessToken({
+      sub: compatId,
+      role: 'employee' as unknown as 'user',
+      did: devRes.rows[0].id
+    }).token
+
+    const entriesRes = await request(app)
+      .get('/api/entries')
+      .set('Authorization', `Bearer ${legacyToken}`)
+    expect(entriesRes.status).toBe(200)
+
+    const usersForbidden = await request(app)
+      .get('/api/users')
+      .set('Authorization', `Bearer ${legacyToken}`)
+    expect(usersForbidden.status).toBe(403)
   }, 30_000)
 })

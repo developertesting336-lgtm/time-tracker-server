@@ -32,7 +32,7 @@ vi.mock('../src/db.js', () => ({
         id: EMP_ID,
         email: 'emp@example.com',
         name: 'Employee',
-        role: 'employee',
+        role: 'user',
         is_active: true,
         must_change_password: false
       }
@@ -191,7 +191,7 @@ describe('automatic screenshot routes workflow', () => {
   beforeEach(() => {
     storedShots.clear()
     adminToken = signAccessToken({ sub: ADMIN_ID, role: 'admin', did: 'dev-admin' }).token
-    empToken = signAccessToken({ sub: EMP_ID, role: 'employee', did: 'dev-emp' }).token
+    empToken = signAccessToken({ sub: EMP_ID, role: 'user', did: 'dev-emp' }).token
   })
 
   afterEach(() => {

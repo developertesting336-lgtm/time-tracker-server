@@ -311,6 +311,24 @@ export const MIGRATIONS: Migration[] = [
         OR (uses_default_password = true AND role = 'employee')
       );
     `
+  },
+  {
+    version: 11,
+    name: 'rename_employee_to_user',
+    sql: `
+      ALTER TABLE users DROP CONSTRAINT IF EXISTS chk_users_default_password_role;
+      ALTER TABLE users DROP CONSTRAINT IF EXISTS users_role_check;
+
+      UPDATE users SET role = 'user' WHERE role = 'employee';
+
+      ALTER TABLE users
+        ADD CONSTRAINT users_role_check CHECK (role IN ('super_admin', 'admin', 'manager', 'user'));
+
+      ALTER TABLE users ADD CONSTRAINT chk_users_default_password_role CHECK (
+        (uses_default_password = false AND password_hash IS NOT NULL)
+        OR (uses_default_password = true AND role = 'user')
+      );
+    `
   }
 ]
 

@@ -27,8 +27,8 @@ describe('canViewScreenshot (mocked)', () => {
   })
 
   it('allows employee to view only their own screenshots', async () => {
-    await expect(canViewScreenshot('emp-1', 'employee', 'emp-1')).resolves.toBe(true)
-    await expect(canViewScreenshot('emp-1', 'employee', 'emp-2')).resolves.toBe(false)
+    await expect(canViewScreenshot('emp-1', 'user', 'emp-1')).resolves.toBe(true)
+    await expect(canViewScreenshot('emp-1', 'user', 'emp-2')).resolves.toBe(false)
     expect(mockQuery).not.toHaveBeenCalled()
   })
 

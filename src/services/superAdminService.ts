@@ -180,8 +180,8 @@ export async function getSuperAdminDashboardStats(): Promise<{
         COUNT(*) FILTER (WHERE role = 'admin')::int AS total_admins,
         COUNT(*) FILTER (WHERE role = 'admin' AND is_active = true AND status = 'active')::int AS active_admins,
         COUNT(*) FILTER (WHERE role = 'admin' AND status = 'blocked')::int AS blocked_admins,
-        COUNT(*) FILTER (WHERE role IN ('employee', 'manager'))::int AS total_employees,
-        COUNT(*) FILTER (WHERE role IN ('employee', 'manager') AND is_active = true AND status = 'active')::int AS active_employees
+        COUNT(*) FILTER (WHERE role IN ('user', 'manager'))::int AS total_employees,
+        COUNT(*) FILTER (WHERE role IN ('user', 'manager') AND is_active = true AND status = 'active')::int AS active_employees
       FROM users
     `),
     pool.query<{ total_screenshots: number }>(
@@ -354,7 +354,7 @@ export async function updatePlatformUser(
   targetUserId: string,
   updates: {
     name?: string
-    role?: 'admin' | 'manager' | 'employee'
+    role?: 'admin' | 'manager' | 'user'
     is_active?: boolean
     admin_id?: string | null
     password?: string
@@ -404,8 +404,8 @@ export async function updatePlatformUser(
         throw new SuperAdminServiceError(400, 'Assigned admin_id must be an active admin user')
       }
       const nextRole = updates.role ?? target.role
-      if (nextRole !== 'manager' && nextRole !== 'employee') {
-        throw new SuperAdminServiceError(400, 'Only manager or employee accounts can be assigned to an admin')
+      if (nextRole !== 'manager' && nextRole !== 'user') {
+        throw new SuperAdminServiceError(400, 'Only manager or user accounts can be assigned to an admin')
       }
     }
 
@@ -515,7 +515,7 @@ export async function blockPlatformUser(
              cascade_blocked_by = $1,
              updated_at = NOW()
          WHERE admin_id = $1
-           AND role IN ('employee', 'manager')
+           AND role IN ('user', 'manager')
            AND status = 'active'
          RETURNING id`,
         [targetUserId, actorId]
@@ -603,7 +603,7 @@ export async function unblockPlatformUser(
              cascade_blocked_by = NULL,
              updated_at = NOW()
          WHERE cascade_blocked_by = $1
-           AND role IN ('employee', 'manager')
+           AND role IN ('user', 'manager')
          RETURNING id`,
         [targetUserId]
       )
@@ -984,8 +984,8 @@ export async function assignUsersToAdmin(
         throw new SuperAdminServiceError(404, 'One or more target users were not found')
       }
       for (const u of usersRes.rows) {
-        if (u.role !== 'manager' && u.role !== 'employee') {
-          throw new SuperAdminServiceError(400, 'Only manager or employee users can be assigned to an admin')
+        if (u.role !== 'manager' && u.role !== 'user') {
+          throw new SuperAdminServiceError(400, 'Only manager or user users can be assigned to an admin')
         }
       }
 

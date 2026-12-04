@@ -28,7 +28,7 @@ const users: Record<string, any> = {
     id: EMP_ID,
     email: 'emp@example.com',
     name: 'Employee',
-    role: 'employee',
+    role: 'user',
     is_active: true,
     must_change_password: false
   }
@@ -92,7 +92,7 @@ function shape(body: any): object {
   )
 }
 
-describe('regression: admin / manager / employee consistent status codes and response shapes', () => {
+describe('regression: admin / manager / user consistent status codes and response shapes', () => {
   const app = createApp()
   let adminToken: string
   let managerToken: string
@@ -101,7 +101,7 @@ describe('regression: admin / manager / employee consistent status codes and res
   beforeEach(() => {
     adminToken = signAccessToken({ sub: ADMIN_ID, role: 'admin', did: 'dev-admin' }).token
     managerToken = signAccessToken({ sub: MANAGER_ID, role: 'manager', did: 'dev-manager' }).token
-    empToken = signAccessToken({ sub: EMP_ID, role: 'employee', did: 'dev-emp' }).token
+    empToken = signAccessToken({ sub: EMP_ID, role: 'user', did: 'dev-emp' }).token
   })
 
   afterEach(() => {
@@ -111,7 +111,7 @@ describe('regression: admin / manager / employee consistent status codes and res
   const roles = [
     { name: 'admin', token: () => adminToken },
     { name: 'manager', token: () => managerToken },
-    { name: 'employee', token: () => empToken }
+    { name: 'user', token: () => empToken }
   ]
 
   it('GET /entries returns 200 and identical response shape for admin, manager and employee', async () => {

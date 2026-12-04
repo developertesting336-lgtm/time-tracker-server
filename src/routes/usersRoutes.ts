@@ -72,7 +72,7 @@ usersRouter.post('/users', async (req: AuthenticatedRequest, res: Response): Pro
     const hasCustomPassword = rawPassword.length > 0
 
     if (!hasCustomPassword) {
-      if (parseResult.data.role !== 'employee') {
+      if (parseResult.data.role !== 'user') {
         res.status(400).json({ error: 'Admins and managers must have a personal password' })
         return
       }
@@ -220,8 +220,8 @@ usersRouter.post(
       }
 
       if (parseResult.data.use_default_password === true) {
-        if (existingTarget.role !== 'employee') {
-          res.status(400).json({ error: 'Only employee accounts can use the default password' })
+        if (existingTarget.role !== 'user') {
+          res.status(400).json({ error: 'Only user accounts can use the default password' })
           return
         }
         const defaultHash = await getDefaultPasswordHash()

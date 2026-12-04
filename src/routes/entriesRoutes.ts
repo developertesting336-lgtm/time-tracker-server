@@ -9,7 +9,7 @@ export const entriesRouter = Router()
 
 /**
  * Verification endpoint: returns stored entries with their activity segments.
- * Scoped by user role (admin sees all; employee/manager see own; legacy device sees device entries).
+ * Scoped by user role (admin sees all; user/manager see own; legacy device sees device entries).
  */
 entriesRouter.get('/entries', requireAuth, async (req: AuthenticatedRequest, res: Response): Promise<void> => {
   try {

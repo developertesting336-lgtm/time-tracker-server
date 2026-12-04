@@ -144,7 +144,7 @@ describe('Phase 2 Super Admin Postgres integration tests', () => {
       email: `emp-int-${suffix}@example.com`,
       name: 'Employee 100%_\\ Int',
       passwordHash: pwHash,
-      role: 'employee',
+      role: 'user',
       mustChangePassword: false
     })
     employeeId = emp.id
@@ -258,7 +258,7 @@ describe('Phase 2 Super Admin Postgres integration tests', () => {
       email: `blk-int-${Date.now()}@example.com`,
       name: 'Block Target',
       passwordHash: pwHash,
-      role: 'employee',
+      role: 'user',
       mustChangePassword: false
     })
     createdUserIds.push(target.id)
@@ -502,7 +502,7 @@ describe('Phase 2 Super Admin Postgres integration tests', () => {
     const demoteRes = await request(app)
       .patch(`/api/super-admin/users/${chosenAdminId}`)
       .set('Authorization', `Bearer ${superAccessToken}`)
-      .send({ role: 'employee' })
+      .send({ role: 'user' })
     expect(demoteRes.status).toBe(409)
     expect(demoteRes.body.error).toContain('1 user(s)')
 
@@ -527,7 +527,7 @@ describe('Phase 2 Super Admin Postgres integration tests', () => {
     expect(promotedRow.rows[0].cascade_blocked_by).toBeNull()
 
     // Restore employee role for cleanup/subsequent checks
-    await pool.query(`UPDATE users SET role = 'employee' WHERE id = $1`, [employeeId])
+    await pool.query(`UPDATE users SET role = 'user' WHERE id = $1`, [employeeId])
 
     // 5. Unassigned filter (?unassigned=true) returns only admin_id IS NULL
     const unassignedRes = await request(app)

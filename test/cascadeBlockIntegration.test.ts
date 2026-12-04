@@ -114,7 +114,7 @@ describe('Step 1 Cascade Blocking & Stats Postgres integration tests', () => {
       email: `e1-cas-${suffix}@example.com`,
       name: 'Emp Active 1',
       passwordHash: pwHash,
-      role: 'employee',
+      role: 'user',
       mustChangePassword: false,
       adminId: adminAId
     })
@@ -125,7 +125,7 @@ describe('Step 1 Cascade Blocking & Stats Postgres integration tests', () => {
       email: `e2-cas-${suffix}@example.com`,
       name: 'Emp Active 2',
       passwordHash: pwHash,
-      role: 'employee',
+      role: 'user',
       mustChangePassword: false,
       adminId: adminAId
     })
@@ -136,7 +136,7 @@ describe('Step 1 Cascade Blocking & Stats Postgres integration tests', () => {
       email: `eblk-cas-${suffix}@example.com`,
       name: 'Emp Already Blocked',
       passwordHash: pwHash,
-      role: 'employee',
+      role: 'user',
       mustChangePassword: false,
       adminId: adminAId
     })

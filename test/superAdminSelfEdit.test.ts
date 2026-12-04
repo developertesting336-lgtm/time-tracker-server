@@ -118,7 +118,7 @@ describe('Super Admin Self-Edit Postgres integration tests', () => {
       email: `emp-self-${suffix}@example.com`,
       name: 'Employee Self Test',
       passwordHash: pwHash,
-      role: 'employee',
+      role: 'user',
       mustChangePassword: false
     })
     createdUserIds.push(emp.id)
@@ -189,7 +189,7 @@ describe('Super Admin Self-Edit Postgres integration tests', () => {
     const nameRes = await request(app)
       .patch('/api/super-admin/me')
       .set('Authorization', `Bearer ${superAccessToken}`)
-      .send({ name: 'Super Self Updated', role: 'employee', status: 'blocked' })
+      .send({ name: 'Super Self Updated', role: 'user', status: 'blocked' })
     expect(nameRes.status).toBe(200)
     expect(nameRes.body.user.name).toBe('Super Self Updated')
     expect(nameRes.body.user.role).toBe('super_admin')
