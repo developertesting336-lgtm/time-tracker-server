@@ -214,6 +214,326 @@ export async function getSuperAdminDashboardStats(): Promise<{
   }
 }
 
+export interface AdminUserListItem {
+  id: string
+  email: string
+  name: string
+  role: 'admin' | 'manager' | 'user'
+  is_active: boolean
+  status: UserStatus
+  uses_default_password: boolean
+  tracking_status: 'running' | 'paused' | 'stopped'
+  today_duration_ms: number
+  total_duration_ms: number
+  today_clicks: number
+  total_clicks: number
+  today_keys: number
+  total_keys: number
+  today_mouse_seconds: number
+  created_at: Date
+  updated_at: Date
+}
+
+export interface AdminUsersListResult {
+  items: AdminUserListItem[]
+  total: number
+  page: number
+  pageSize: number
+}
+
+const ADMIN_USERS_SORT_MAP: Record<string, string> = {
+  created_at_desc: 'u.created_at DESC, u.id ASC',
+  created_at_asc: 'u.created_at ASC, u.id ASC',
+  name_asc: 'LOWER(u.name) ASC, u.id ASC',
+  name_desc: 'LOWER(u.name) DESC, u.id ASC',
+  role_asc: 'u.role ASC, LOWER(u.name) ASC, u.id ASC',
+  status_asc: 'u.status ASC, LOWER(u.name) ASC, u.id ASC'
+}
+
+function parseDateBoundary(raw: string, endOfDay: boolean): Date {
+  const trimmed = raw.trim()
+  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+    const iso = endOfDay ? `${trimmed}T23:59:59.999Z` : `${trimmed}T00:00:00.000Z`
+    const parsed = new Date(iso)
+    if (Number.isNaN(parsed.getTime())) {
+      throw new SuperAdminServiceError(400, 'Invalid date parameter')
+    }
+    return parsed
+  }
+  const parsed = new Date(trimmed)
+  if (Number.isNaN(parsed.getTime())) {
+    throw new SuperAdminServiceError(400, 'Invalid date parameter')
+  }
+  return parsed
+}
+
+async function fetchUserActivityStats(
+  pool: pg.Pool,
+  userIds: string[],
+  todayStart: Date,
+  rangeFrom?: Date,
+  rangeTo?: Date
+): Promise<{
+  timeMap: Map<string, { today_duration_ms: number; total_duration_ms: number; tracking_status: 'running' | 'paused' | 'stopped' }>
+  inputMap: Map<string, { today_clicks: number; total_clicks: number; today_keys: number; total_keys: number; today_mouse_seconds: number }>
+}> {
+  const timeMap = new Map<
+    string,
+    { today_duration_ms: number; total_duration_ms: number; tracking_status: 'running' | 'paused' | 'stopped' }
+  >()
+  const inputMap = new Map<
+    string,
+    { today_clicks: number; total_clicks: number; today_keys: number; total_keys: number; today_mouse_seconds: number }
+  >()
+  if (userIds.length === 0) {
+    return { timeMap, inputMap }
+  }
+
+  const timeParams: unknown[] = [userIds, todayStart.toISOString()]
+  let rangeFilterSql = ''
+  if (rangeFrom && rangeTo) {
+    timeParams.push(rangeFrom.toISOString(), rangeTo.toISOString())
+    rangeFilterSql = `FILTER (WHERE started_at >= $3 AND started_at <= $4)`
+  }
+
+  const inputParams: unknown[] = [userIds, todayStart.toISOString()]
+  let inputRangeFilterSql = ''
+  if (rangeFrom && rangeTo) {
+    inputParams.push(rangeFrom.toISOString(), rangeTo.toISOString())
+    inputRangeFilterSql = `FILTER (WHERE bucket_start >= $3 AND bucket_start <= $4)`
+  }
+
+  const [timeAgg, inputAgg] = await Promise.all([
+    pool.query<{
+      user_id: string
+      today_duration_ms: string
+      total_duration_ms: string
+      has_running: boolean
+      has_paused: boolean
+    }>(
+      `SELECT user_id,
+              COALESCE(SUM(
+                CASE
+                  WHEN status = 'stopped' AND ended_at IS NOT NULL THEN COALESCE(duration_ms, 0)
+                  WHEN status = 'running' AND ended_at IS NULL AND updated_at >= NOW() - INTERVAL '2 minutes'
+                    THEN GREATEST(0, COALESCE(accumulated_ms, 0) + (EXTRACT(EPOCH FROM (NOW() - started_at)) * 1000)::bigint)
+                  ELSE 0
+                END
+              ) FILTER (WHERE started_at >= $2), 0)::bigint AS today_duration_ms,
+              COALESCE(SUM(
+                CASE
+                  WHEN status = 'stopped' AND ended_at IS NOT NULL THEN COALESCE(duration_ms, 0)
+                  WHEN status = 'running' AND ended_at IS NULL AND updated_at >= NOW() - INTERVAL '2 minutes'
+                    THEN GREATEST(0, COALESCE(accumulated_ms, 0) + (EXTRACT(EPOCH FROM (NOW() - started_at)) * 1000)::bigint)
+                  ELSE 0
+                END
+              ) ${rangeFilterSql}, 0)::bigint AS total_duration_ms,
+              BOOL_OR(status = 'running' AND ended_at IS NULL) AS has_running,
+              BOOL_OR(status = 'paused' AND ended_at IS NULL) AS has_paused
+       FROM time_entries
+       WHERE user_id = ANY($1::uuid[])
+       GROUP BY user_id`,
+      timeParams
+    ),
+    pool.query<{
+      user_id: string
+      today_clicks: string
+      total_clicks: string
+      today_keys: string
+      total_keys: string
+      today_mouse_seconds: string
+    }>(
+      `SELECT user_id,
+              COALESCE(SUM(click_count) FILTER (WHERE bucket_start >= $2), 0)::bigint AS today_clicks,
+              COALESCE(SUM(click_count) ${inputRangeFilterSql}, 0)::bigint AS total_clicks,
+              COALESCE(SUM(key_count) FILTER (WHERE bucket_start >= $2), 0)::bigint AS today_keys,
+              COALESCE(SUM(key_count) ${inputRangeFilterSql}, 0)::bigint AS total_keys,
+              COALESCE(SUM(mouse_active_seconds) FILTER (WHERE bucket_start >= $2), 0)::bigint AS today_mouse_seconds
+       FROM input_buckets
+       WHERE user_id = ANY($1::uuid[])
+       GROUP BY user_id`,
+      inputParams
+    )
+  ])
+
+  for (const row of timeAgg.rows) {
+    timeMap.set(row.user_id, {
+      today_duration_ms: Number(row.today_duration_ms ?? 0),
+      total_duration_ms: Number(row.total_duration_ms ?? 0),
+      tracking_status: row.has_running ? 'running' : row.has_paused ? 'paused' : 'stopped'
+    })
+  }
+  for (const row of inputAgg.rows) {
+    inputMap.set(row.user_id, {
+      today_clicks: Number(row.today_clicks ?? 0),
+      total_clicks: Number(row.total_clicks ?? 0),
+      today_keys: Number(row.today_keys ?? 0),
+      total_keys: Number(row.total_keys ?? 0),
+      today_mouse_seconds: Number(row.today_mouse_seconds ?? 0)
+    })
+  }
+
+  return { timeMap, inputMap }
+}
+
+export async function listAdminUsers(filter: {
+  search?: string
+  role?: 'admin' | 'manager' | 'user'
+  status?: UserStatus
+  page: number
+  pageSize: number
+  sort?: string
+  from?: string
+  to?: string
+  tz?: string
+}): Promise<AdminUsersListResult> {
+  const todayStart = getTodayStartInTz(filter.tz)
+  let rangeFrom: Date | undefined
+  let rangeTo: Date | undefined
+  if (filter.from && filter.to) {
+    rangeFrom = parseDateBoundary(filter.from, false)
+    rangeTo = parseDateBoundary(filter.to, true)
+    if (rangeFrom > rangeTo) {
+      throw new SuperAdminServiceError(400, '"from" date must be before or equal to "to" date')
+    }
+  } else if (filter.from || filter.to) {
+    throw new SuperAdminServiceError(400, 'Both "from" and "to" must be provided together')
+  }
+
+  const pool = getPool()!
+  const conditions: string[] = [`u.role <> 'super_admin'`]
+  const params: unknown[] = []
+
+  if (filter.search && filter.search.trim()) {
+    const escaped = `%${escapeLikePattern(filter.search.trim())}%`
+    params.push(escaped)
+    conditions.push(`(u.email ILIKE $${params.length} ESCAPE '\\' OR u.name ILIKE $${params.length} ESCAPE '\\')`)
+  }
+  if (filter.role) {
+    params.push(filter.role)
+    conditions.push(`u.role = $${params.length}`)
+  }
+  if (filter.status) {
+    params.push(filter.status)
+    conditions.push(`u.status = $${params.length}`)
+  }
+
+  const whereSql = `WHERE ${conditions.join(' AND ')}`
+  const isTimeSort = filter.sort === 'today_time_desc' || filter.sort === 'total_time_desc'
+  let sortJoinSql = ''
+  let orderBySql =
+    (filter.sort && ADMIN_USERS_SORT_MAP[filter.sort]) || ADMIN_USERS_SORT_MAP.created_at_desc
+
+  if (filter.sort === 'today_time_desc') {
+    params.push(todayStart.toISOString())
+    const todayParam = `$${params.length}`
+    sortJoinSql = `
+      LEFT JOIN (
+        SELECT user_id,
+               COALESCE(SUM(
+                 CASE
+                   WHEN status = 'stopped' AND ended_at IS NOT NULL THEN COALESCE(duration_ms, 0)
+                   WHEN status = 'running' AND ended_at IS NULL AND updated_at >= NOW() - INTERVAL '2 minutes'
+                     THEN GREATEST(0, COALESCE(accumulated_ms, 0) + (EXTRACT(EPOCH FROM (NOW() - started_at)) * 1000)::bigint)
+                   ELSE 0
+                 END
+               ), 0)::bigint AS sort_duration_ms
+        FROM time_entries
+        WHERE started_at >= ${todayParam}
+        GROUP BY user_id
+      ) te_sort ON te_sort.user_id = u.id`
+    orderBySql = 'COALESCE(te_sort.sort_duration_ms, 0) DESC, u.id ASC'
+  } else if (filter.sort === 'total_time_desc') {
+    let totalWhereSql = ''
+    if (rangeFrom && rangeTo) {
+      params.push(rangeFrom.toISOString(), rangeTo.toISOString())
+      totalWhereSql = `WHERE started_at >= $${params.length - 1} AND started_at <= $${params.length}`
+    }
+    sortJoinSql = `
+      LEFT JOIN (
+        SELECT user_id,
+               COALESCE(SUM(
+                 CASE
+                   WHEN status = 'stopped' AND ended_at IS NOT NULL THEN COALESCE(duration_ms, 0)
+                   WHEN status = 'running' AND ended_at IS NULL AND updated_at >= NOW() - INTERVAL '2 minutes'
+                     THEN GREATEST(0, COALESCE(accumulated_ms, 0) + (EXTRACT(EPOCH FROM (NOW() - started_at)) * 1000)::bigint)
+                   ELSE 0
+                 END
+               ), 0)::bigint AS sort_duration_ms
+        FROM time_entries
+        ${totalWhereSql}
+        GROUP BY user_id
+      ) te_sort ON te_sort.user_id = u.id`
+    orderBySql = 'COALESCE(te_sort.sort_duration_ms, 0) DESC, u.id ASC'
+  }
+
+  const countParams = isTimeSort ? params.slice(0, params.length - (filter.sort === 'today_time_desc' ? 1 : rangeFrom && rangeTo ? 2 : 0)) : params
+  const countRes = await pool.query<{ total: number }>(
+    `SELECT COUNT(*)::int AS total FROM users u ${whereSql}`,
+    countParams
+  )
+  const total = Number(countRes.rows[0]?.total ?? 0)
+  const lastValidPage = Math.max(1, Math.ceil(total / filter.pageSize))
+  const safePage = Math.min(Math.max(1, filter.page), lastValidPage)
+  const offset = (safePage - 1) * filter.pageSize
+
+  const limitParam = `$${params.length + 1}`
+  const offsetParam = `$${params.length + 2}`
+  const rowsRes = await pool.query<
+    Omit<
+      AdminUserListItem,
+      | 'tracking_status'
+      | 'today_duration_ms'
+      | 'total_duration_ms'
+      | 'today_clicks'
+      | 'total_clicks'
+      | 'today_keys'
+      | 'total_keys'
+      | 'today_mouse_seconds'
+    >
+  >(
+    `SELECT u.id, u.email, u.name, u.role, u.is_active, u.status, u.uses_default_password,
+            u.created_at, u.updated_at
+     FROM users u
+     ${sortJoinSql}
+     ${whereSql}
+     ORDER BY ${orderBySql}
+     LIMIT ${limitParam} OFFSET ${offsetParam}`,
+    [...params, filter.pageSize, offset]
+  )
+
+  const { timeMap, inputMap } = await fetchUserActivityStats(
+    pool,
+    rowsRes.rows.map((r) => r.id),
+    todayStart,
+    rangeFrom,
+    rangeTo
+  )
+
+  const items: AdminUserListItem[] = rowsRes.rows.map((u) => {
+    const t = timeMap.get(u.id)
+    const inp = inputMap.get(u.id)
+    return {
+      ...u,
+      tracking_status: t?.tracking_status ?? 'stopped',
+      today_duration_ms: t?.today_duration_ms ?? 0,
+      total_duration_ms: t?.total_duration_ms ?? 0,
+      today_clicks: inp?.today_clicks ?? 0,
+      total_clicks: inp?.total_clicks ?? 0,
+      today_keys: inp?.today_keys ?? 0,
+      total_keys: inp?.total_keys ?? 0,
+      today_mouse_seconds: inp?.today_mouse_seconds ?? 0
+    }
+  })
+
+  return {
+    items,
+    total,
+    page: safePage,
+    pageSize: filter.pageSize
+  }
+}
+
 export async function listPlatformUsers(filter: {
   search?: string
   role?: UserRole
@@ -275,59 +595,11 @@ export async function listPlatformUsers(filter: {
     )
   ])
 
-  const userIds = rowsRes.rows.map((r) => r.id)
-  const timeMap = new Map<string, { today_duration_ms: number; total_duration_ms: number }>()
-  const inputMap = new Map<string, { total_clicks: number; total_keys: number }>()
-
-  if (userIds.length > 0) {
-    const [timeAgg, inputAgg] = await Promise.all([
-      pool.query<{ user_id: string; today_duration_ms: string; total_duration_ms: string }>(
-        `SELECT user_id,
-                COALESCE(SUM(
-                  CASE
-                    WHEN status = 'stopped' AND ended_at IS NOT NULL THEN COALESCE(duration_ms, 0)
-                    WHEN status = 'running' AND ended_at IS NULL AND updated_at >= NOW() - INTERVAL '2 minutes'
-                      THEN GREATEST(0, COALESCE(accumulated_ms, 0) + (EXTRACT(EPOCH FROM (NOW() - started_at)) * 1000)::bigint)
-                    ELSE 0
-                  END
-                ) FILTER (WHERE started_at >= $2), 0)::bigint AS today_duration_ms,
-                COALESCE(SUM(
-                  CASE
-                    WHEN status = 'stopped' AND ended_at IS NOT NULL THEN COALESCE(duration_ms, 0)
-                    WHEN status = 'running' AND ended_at IS NULL AND updated_at >= NOW() - INTERVAL '2 minutes'
-                      THEN GREATEST(0, COALESCE(accumulated_ms, 0) + (EXTRACT(EPOCH FROM (NOW() - started_at)) * 1000)::bigint)
-                    ELSE 0
-                  END
-                ), 0)::bigint AS total_duration_ms
-         FROM time_entries
-         WHERE user_id = ANY($1::uuid[])
-         GROUP BY user_id`,
-        [userIds, todayStart.toISOString()]
-      ),
-      pool.query<{ user_id: string; total_clicks: string; total_keys: string }>(
-        `SELECT user_id,
-                COALESCE(SUM(click_count), 0)::bigint AS total_clicks,
-                COALESCE(SUM(key_count), 0)::bigint AS total_keys
-         FROM input_buckets
-         WHERE user_id = ANY($1::uuid[])
-         GROUP BY user_id`,
-        [userIds]
-      )
-    ])
-
-    for (const row of timeAgg.rows) {
-      timeMap.set(row.user_id, {
-        today_duration_ms: Number(row.today_duration_ms ?? 0),
-        total_duration_ms: Number(row.total_duration_ms ?? 0)
-      })
-    }
-    for (const row of inputAgg.rows) {
-      inputMap.set(row.user_id, {
-        total_clicks: Number(row.total_clicks ?? 0),
-        total_keys: Number(row.total_keys ?? 0)
-      })
-    }
-  }
+  const { timeMap, inputMap } = await fetchUserActivityStats(
+    pool,
+    rowsRes.rows.map((r) => r.id),
+    todayStart
+  )
 
   const items = rowsRes.rows.map((u) => {
     const t = timeMap.get(u.id)
