@@ -153,6 +153,10 @@ export const CreateScreenshotRequestSchema = z.object({
   user_id: z.string().uuid('user_id must be a valid UUID')
 })
 
+export const FailScreenshotRequestSchema = z.object({
+  reason: z.enum(['locked_or_asleep', 'capture_failed'])
+})
+
 export const ListScreenshotsQuerySchema = z.object({
   entry_id: z.string().uuid('entry_id must be a valid UUID').optional(),
   user_id: z.string().uuid('user_id must be a valid UUID').optional(),

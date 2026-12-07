@@ -530,6 +530,38 @@ export async function expireScreenshotRequestById(
   return getScreenshotRequestById(id)
 }
 
+export type ScreenshotFailureReasonCode = 'locked_or_asleep' | 'capture_failed'
+
+export const SCREENSHOT_FAILURE_REASON_MESSAGES: Record<ScreenshotFailureReasonCode, string> = {
+  locked_or_asleep: "User's PC is locked or asleep",
+  capture_failed: "Screenshot could not be captured on the user's device"
+}
+
+export async function failScreenshotRequestById(
+  id: string,
+  userId: string,
+  reason: ScreenshotFailureReasonCode
+): Promise<ScreenshotRequestRecord | null> {
+  const pool = getPool()!
+  const failureReasonText = SCREENSHOT_FAILURE_REASON_MESSAGES[reason]
+  const res = await pool.query<ScreenshotRequestRecord>(
+    `UPDATE screenshot_requests
+     SET status = 'failed',
+         failure_reason = $3,
+         completed_at = NOW()
+     WHERE id = $1 AND user_id = $2 AND status = 'pending' AND expires_at > NOW()
+     RETURNING ${REQUEST_SELECT_COLS}`,
+    [id, userId, failureReasonText]
+  )
+  if (res.rows[0]) return res.rows[0]
+
+  const existing = await getScreenshotRequestById(id)
+  if (!existing || existing.user_id !== userId) {
+    return null
+  }
+  return existing
+}
+
 export function buildScreenshotDownloadFilename(
   userEmailOrName: string | null | undefined,
   capturedAt: Date,

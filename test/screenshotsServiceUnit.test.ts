@@ -11,6 +11,7 @@ vi.mock('../src/db.js', () => ({
 
 import {
   canViewScreenshot,
+  failScreenshotRequestById,
   getUserScreenshotSettings,
   listScreenshots
 } from '../src/services/screenshotsService.js'
@@ -90,5 +91,41 @@ describe('screenshot cap max_per_user propagation (mocked)', () => {
         process.env.SCREENSHOT_MAX_PER_USER = prev
       }
     }
+  })
+
+  it('failScreenshotRequestById updates pending request for owner, returns null for another user, and is idempotent on non-pending', async () => {
+    const failedRow = {
+      id: 'req-1',
+      user_id: 'emp-1',
+      requested_by: 'admin-1',
+      status: 'failed',
+      failure_reason: "User's PC is locked or asleep",
+      created_at: new Date(),
+      expires_at: new Date(),
+      completed_at: new Date(),
+      screenshot_id: null
+    }
+    mockQuery.mockResolvedValueOnce({ rows: [failedRow] })
+    const res1 = await failScreenshotRequestById('req-1', 'emp-1', 'locked_or_asleep')
+    expect(res1).toEqual(failedRow)
+    expect(mockQuery).toHaveBeenCalledTimes(1)
+    expect(mockQuery.mock.calls[0][1]).toEqual(['req-1', 'emp-1', "User's PC is locked or asleep"])
+
+    // Another user: UPDATE returns no rows, getScreenshotRequestById returns emp-1's row -> null
+    mockQuery
+      .mockResolvedValueOnce({ rows: [] })
+      .mockResolvedValueOnce({ rows: [] })
+      .mockResolvedValueOnce({ rows: [{ ...failedRow, status: 'pending', failure_reason: null }] })
+    await expect(failScreenshotRequestById('req-1', 'other-1', 'capture_failed')).resolves.toBeNull()
+
+    // Non-pending own request: returns existing row without overwriting
+    const completedRow = { ...failedRow, status: 'completed', failure_reason: null }
+    mockQuery
+      .mockResolvedValueOnce({ rows: [] })
+      .mockResolvedValueOnce({ rows: [] })
+      .mockResolvedValueOnce({ rows: [completedRow] })
+    await expect(failScreenshotRequestById('req-1', 'emp-1', 'locked_or_asleep')).resolves.toEqual(
+      completedRow
+    )
   })
 })

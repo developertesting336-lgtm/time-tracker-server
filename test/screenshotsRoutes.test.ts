@@ -6,9 +6,11 @@ process.env.JWT_SECRET = 'test-secret-key-with-at-least-32-characters-long'
 const SUPER_ADMIN_ID = '00000000-0000-4000-8000-000000000001'
 const ADMIN_ID = '11111111-1111-4111-8111-111111111111'
 const EMP_ID = '22222222-2222-4222-8222-222222222222'
+const OTHER_EMP_ID = '22222222-2222-4222-8222-222222222223'
 const ENTRY_ID = '33333333-3333-4333-8333-333333333333'
 const MISSING_ENTRY_ID = '44444444-4444-4444-8444-444444444444'
 const REQ_ID = '55555555-5555-4555-8555-555555555555'
+const NON_PENDING_REQ_ID = '66666666-6666-4666-8666-666666666666'
 const SHOT_ID = '77777777-7777-4777-8777-777777777777'
 const LIMIT_SHOT_ID = '99999999-9999-4999-8999-999999999999'
 const MISSING_SHOT_ID = '88888888-8888-4888-8888-888888888888'
@@ -51,11 +53,21 @@ vi.mock('../src/db.js', () => ({
         must_change_password: false
       }
     }
+    if (id === OTHER_EMP_ID) {
+      return {
+        id: OTHER_EMP_ID,
+        email: 'other@example.com',
+        name: 'Other Employee',
+        role: 'user',
+        is_active: true,
+        must_change_password: false
+      }
+    }
     return null
   }),
   getDeviceById: vi.fn(async (id: string) => ({
     id,
-    user_id: id === 'dev-admin' ? ADMIN_ID : EMP_ID,
+    user_id: id === 'dev-admin' ? ADMIN_ID : id === 'dev-other' ? OTHER_EMP_ID : EMP_ID,
     revoked_at: null
   })),
   touchDevice: vi.fn(async () => {})
@@ -158,6 +170,35 @@ vi.mock('../src/services/screenshotsService.js', async (importOriginal) => {
           expires_at: new Date(),
           completed_at: null,
           screenshot_id: null
+        }
+      }
+      return null
+    }),
+    failScreenshotRequestById: vi.fn(async (id: string, userId: string, reason: 'locked_or_asleep' | 'capture_failed') => {
+      if (id === REQ_ID && userId === EMP_ID) {
+        return {
+          id: REQ_ID,
+          user_id: EMP_ID,
+          requested_by: ADMIN_ID,
+          status: 'failed',
+          failure_reason: actual.SCREENSHOT_FAILURE_REASON_MESSAGES[reason],
+          created_at: new Date(),
+          expires_at: new Date(Date.now() + 60_000),
+          completed_at: new Date(),
+          screenshot_id: null
+        }
+      }
+      if (id === NON_PENDING_REQ_ID && userId === EMP_ID) {
+        return {
+          id: NON_PENDING_REQ_ID,
+          user_id: EMP_ID,
+          requested_by: ADMIN_ID,
+          status: 'completed',
+          failure_reason: null,
+          created_at: new Date(),
+          expires_at: new Date(Date.now() + 60_000),
+          completed_at: new Date(),
+          screenshot_id: SHOT_ID
         }
       }
       return null
@@ -386,5 +427,59 @@ describe('automatic screenshot routes workflow', () => {
       .delete(`/api/screenshots?user_id=${SUPER_ADMIN_ID}&all=true`)
       .set('Authorization', `Bearer ${adminToken}`)
     expect(saDelRes.status).toBe(403)
+  })
+
+  it('allows target user to fail own pending request, rejects invalid reason, blocks admin/other user with 404, and is idempotent on non-pending', async () => {
+    const otherEmpToken = signAccessToken({ sub: OTHER_EMP_ID, role: 'user', did: 'dev-other' }).token
+
+    const okLocked = await request(app)
+      .post(`/api/screenshots/requests/${REQ_ID}/fail`)
+      .set('Authorization', `Bearer ${empToken}`)
+      .send({ reason: 'locked_or_asleep' })
+    expect(okLocked.status).toBe(200)
+    expect(okLocked.body.request.status).toBe('failed')
+    expect(okLocked.body.request.failure_reason).toBe("User's PC is locked or asleep")
+
+    const okCaptureFailed = await request(app)
+      .post(`/api/screenshots/requests/${REQ_ID}/fail`)
+      .set('Authorization', `Bearer ${empToken}`)
+      .send({ reason: 'capture_failed' })
+    expect(okCaptureFailed.status).toBe(200)
+    expect(okCaptureFailed.body.request.status).toBe('failed')
+    expect(okCaptureFailed.body.request.failure_reason).toBe(
+      "Screenshot could not be captured on the user's device"
+    )
+
+    const otherUserRes = await request(app)
+      .post(`/api/screenshots/requests/${REQ_ID}/fail`)
+      .set('Authorization', `Bearer ${otherEmpToken}`)
+      .send({ reason: 'locked_or_asleep' })
+    expect(otherUserRes.status).toBe(404)
+
+    const adminRes = await request(app)
+      .post(`/api/screenshots/requests/${REQ_ID}/fail`)
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ reason: 'locked_or_asleep' })
+    expect(adminRes.status).toBe(404)
+
+    const nonPendingRes = await request(app)
+      .post(`/api/screenshots/requests/${NON_PENDING_REQ_ID}/fail`)
+      .set('Authorization', `Bearer ${empToken}`)
+      .send({ reason: 'locked_or_asleep' })
+    expect(nonPendingRes.status).toBe(200)
+    expect(nonPendingRes.body.request.status).toBe('completed')
+    expect(nonPendingRes.body.request.failure_reason).toBeNull()
+
+    const invalidReasonRes = await request(app)
+      .post(`/api/screenshots/requests/${REQ_ID}/fail`)
+      .set('Authorization', `Bearer ${empToken}`)
+      .send({ reason: 'custom_free_text' })
+    expect(invalidReasonRes.status).toBe(400)
+
+    const missingReasonRes = await request(app)
+      .post(`/api/screenshots/requests/${REQ_ID}/fail`)
+      .set('Authorization', `Bearer ${empToken}`)
+      .send({})
+    expect(missingReasonRes.status).toBe(400)
   })
 })

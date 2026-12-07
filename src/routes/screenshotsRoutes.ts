@@ -7,6 +7,7 @@ import { getScreenshotMaxBytes, getScreenshotSignedUrlTtlSeconds } from '../conf
 import { AuthenticatedRequest, isAdminLike, requireAuth, requireRole } from '../middleware/auth.js'
 import {
   CreateScreenshotRequestSchema,
+  FailScreenshotRequestSchema,
   ListScreenshotsQuerySchema,
   UpdateScreenshotSettingsSchema,
   UuidSchema
@@ -20,6 +21,7 @@ import {
   deleteScreenshotRow,
   deleteUserScreenshots,
   expireScreenshotRequestById,
+  failScreenshotRequestById,
   getPendingScreenshotRequestsForUser,
   getScreenshotById,
   getScreenshotRequestById,
@@ -320,6 +322,56 @@ screenshotsRouter.post(
         err instanceof Error ? err.message : String(err)
       )
       res.status(500).json({ error: 'Failed to expire screenshot request' })
+    }
+  }
+)
+
+screenshotsRouter.post(
+  '/screenshots/requests/:id/fail',
+  requireAuth,
+  async (req: AuthenticatedRequest, res: Response): Promise<void> => {
+    if (isUsingMemoryFallback()) {
+      res.status(503).json({ error: 'Screenshots require PostgreSQL' })
+      return
+    }
+    if (!req.user) {
+      res.status(401).json({ error: 'User authentication required' })
+      return
+    }
+
+    const idResult = UuidSchema.safeParse(req.params.id)
+    if (!idResult.success) {
+      res.status(400).json({ error: 'Invalid request ID' })
+      return
+    }
+
+    const parsed = FailScreenshotRequestSchema.safeParse(req.body ?? {})
+    if (!parsed.success) {
+      res.status(400).json({
+        error: 'Invalid failure reason',
+        details: parsed.error.flatten().fieldErrors
+      })
+      return
+    }
+
+    try {
+      const updated = await failScreenshotRequestById(
+        idResult.data,
+        req.user.id,
+        parsed.data.reason
+      )
+      if (!updated) {
+        res.status(404).json({ error: 'Screenshot request not found' })
+        return
+      }
+
+      res.json({ request: updated })
+    } catch (err) {
+      console.error(
+        '[screenshotsRoutes] POST /screenshots/requests/:id/fail error:',
+        err instanceof Error ? err.message : String(err)
+      )
+      res.status(500).json({ error: 'Failed to update screenshot request' })
     }
   }
 )
