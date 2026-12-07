@@ -16,6 +16,7 @@ export interface ScreenshotSettingsView {
   interval_minutes: number
   consent_version_required: number
   consent_accepted: boolean
+  max_per_user: number
 }
 
 export async function getUserScreenshotSettings(userId: string): Promise<ScreenshotSettingsView> {
@@ -38,7 +39,8 @@ export async function getUserScreenshotSettings(userId: string): Promise<Screens
     enabled: row ? Boolean(row.enabled) : false,
     interval_minutes: row ? Number(row.interval_minutes) : 10,
     consent_version_required: consentVersion,
-    consent_accepted: (consentRes.rowCount ?? 0) > 0
+    consent_accepted: (consentRes.rowCount ?? 0) > 0,
+    max_per_user: getScreenshotMaxPerUser()
   }
 }
 
@@ -400,6 +402,7 @@ export async function listScreenshots(filter: {
     total: Number(countRes.rows[0]?.total ?? 0),
     limit: filter.limit,
     offset: filter.offset,
+    max_per_user: getScreenshotMaxPerUser(),
     items: rowsRes.rows
   }
 }

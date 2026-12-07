@@ -9,7 +9,11 @@ vi.mock('../src/db.js', () => ({
   getPool: () => ({ query: mockQuery })
 }))
 
-import { canViewScreenshot } from '../src/services/screenshotsService.js'
+import {
+  canViewScreenshot,
+  getUserScreenshotSettings,
+  listScreenshots
+} from '../src/services/screenshotsService.js'
 
 describe('canViewScreenshot (mocked)', () => {
   beforeEach(() => {
@@ -47,5 +51,44 @@ describe('canViewScreenshot (mocked)', () => {
     mockQuery.mockResolvedValueOnce({ rowCount: 0 })
     await expect(canViewScreenshot('mgr-1', 'manager', 'emp-other')).resolves.toBe(false)
     expect(mockQuery).toHaveBeenCalledTimes(4)
+  })
+})
+
+describe('screenshot cap max_per_user propagation (mocked)', () => {
+  beforeEach(() => {
+    mockQuery.mockReset()
+  })
+
+  it('returns configured SCREENSHOT_MAX_PER_USER in getUserScreenshotSettings and listScreenshots', async () => {
+    const prev = process.env.SCREENSHOT_MAX_PER_USER
+    process.env.SCREENSHOT_MAX_PER_USER = '55'
+    try {
+      mockQuery
+        .mockResolvedValueOnce({ rows: [{ enabled: true, interval_minutes: 10 }] })
+        .mockResolvedValueOnce({ rowCount: 1 })
+
+      const settings = await getUserScreenshotSettings('user-1')
+      expect(settings.max_per_user).toBe(55)
+
+      mockQuery
+        .mockResolvedValueOnce({ rows: [{ total: 12 }] })
+        .mockResolvedValueOnce({ rows: [] })
+
+      const list = await listScreenshots({
+        viewerId: 'admin-1',
+        viewerRole: 'admin',
+        from: new Date('2026-12-01T00:00:00.000Z'),
+        to: new Date('2026-12-07T23:59:59.000Z'),
+        limit: 60,
+        offset: 0
+      })
+      expect(list.max_per_user).toBe(55)
+    } finally {
+      if (prev === undefined) {
+        delete process.env.SCREENSHOT_MAX_PER_USER
+      } else {
+        process.env.SCREENSHOT_MAX_PER_USER = prev
+      }
+    }
   })
 })
