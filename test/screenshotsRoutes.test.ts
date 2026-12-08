@@ -174,7 +174,7 @@ vi.mock('../src/services/screenshotsService.js', async (importOriginal) => {
       }
       return null
     }),
-    failScreenshotRequestById: vi.fn(async (id: string, userId: string, reason: 'locked_or_asleep' | 'capture_failed') => {
+    failScreenshotRequestById: vi.fn(async (id: string, userId: string, reason: 'locked_or_asleep' | 'capture_failed' | 'capture_timeout' | 'upload_timeout' | 'capture_empty' | 'upload_rejected' | 'entry_not_synced') => {
       if (id === REQ_ID && userId === EMP_ID) {
         return {
           id: REQ_ID,
@@ -449,6 +449,40 @@ describe('automatic screenshot routes workflow', () => {
     expect(okCaptureFailed.body.request.failure_reason).toBe(
       "Screenshot could not be captured on the user's device"
     )
+
+    const okCaptureTimeout = await request(app)
+      .post(`/api/screenshots/requests/${REQ_ID}/fail`)
+      .set('Authorization', `Bearer ${empToken}`)
+      .send({ reason: 'capture_timeout' })
+    expect(okCaptureTimeout.status).toBe(200)
+    expect(okCaptureTimeout.body.request.status).toBe('failed')
+    expect(okCaptureTimeout.body.request.failure_reason).toBe(
+      "The user's device took too long to capture the screenshot"
+    )
+
+    const okUploadTimeout = await request(app)
+      .post(`/api/screenshots/requests/${REQ_ID}/fail`)
+      .set('Authorization', `Bearer ${empToken}`)
+      .send({ reason: 'upload_timeout' })
+    expect(okUploadTimeout.status).toBe(200)
+    expect(okUploadTimeout.body.request.status).toBe('failed')
+    expect(okUploadTimeout.body.request.failure_reason).toBe(
+      "The user's device took too long to upload the screenshot"
+    )
+
+    for (const [code, expectedMsg] of [
+      ['capture_empty', "The user's device returned an empty screen capture"],
+      ['upload_rejected', 'The server rejected the screenshot upload'],
+      ['entry_not_synced', 'The active time entry has not synced to the server yet']
+    ] as const) {
+      const res = await request(app)
+        .post(`/api/screenshots/requests/${REQ_ID}/fail`)
+        .set('Authorization', `Bearer ${empToken}`)
+        .send({ reason: code })
+      expect(res.status).toBe(200)
+      expect(res.body.request.status).toBe('failed')
+      expect(res.body.request.failure_reason).toBe(expectedMsg)
+    }
 
     const otherUserRes = await request(app)
       .post(`/api/screenshots/requests/${REQ_ID}/fail`)

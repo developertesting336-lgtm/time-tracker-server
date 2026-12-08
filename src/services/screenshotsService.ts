@@ -530,11 +530,23 @@ export async function expireScreenshotRequestById(
   return getScreenshotRequestById(id)
 }
 
-export type ScreenshotFailureReasonCode = 'locked_or_asleep' | 'capture_failed'
+export type ScreenshotFailureReasonCode =
+  | 'locked_or_asleep'
+  | 'capture_failed'
+  | 'capture_timeout'
+  | 'upload_timeout'
+  | 'capture_empty'
+  | 'upload_rejected'
+  | 'entry_not_synced'
 
 export const SCREENSHOT_FAILURE_REASON_MESSAGES: Record<ScreenshotFailureReasonCode, string> = {
   locked_or_asleep: "User's PC is locked or asleep",
-  capture_failed: "Screenshot could not be captured on the user's device"
+  capture_failed: "Screenshot could not be captured on the user's device",
+  capture_timeout: "The user's device took too long to capture the screenshot",
+  upload_timeout: "The user's device took too long to upload the screenshot",
+  capture_empty: "The user's device returned an empty screen capture",
+  upload_rejected: 'The server rejected the screenshot upload',
+  entry_not_synced: 'The active time entry has not synced to the server yet'
 }
 
 export async function failScreenshotRequestById(

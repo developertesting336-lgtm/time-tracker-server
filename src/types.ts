@@ -154,7 +154,15 @@ export const CreateScreenshotRequestSchema = z.object({
 })
 
 export const FailScreenshotRequestSchema = z.object({
-  reason: z.enum(['locked_or_asleep', 'capture_failed'])
+  reason: z.enum([
+    'locked_or_asleep',
+    'capture_failed',
+    'capture_timeout',
+    'upload_timeout',
+    'capture_empty',
+    'upload_rejected',
+    'entry_not_synced'
+  ])
 })
 
 export const ListScreenshotsQuerySchema = z.object({
