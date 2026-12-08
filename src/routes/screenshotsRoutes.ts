@@ -520,18 +520,34 @@ screenshotsRouter.post(
         res.status(403).json({ error: 'Time entry belongs to another user' })
         return
       }
-      if (entry.status !== 'running' && entry.status !== 'paused') {
-        res.status(409).json({
-          error: 'entry_not_open',
-          message: 'Screenshots can only be uploaded for running or paused entries'
-        })
-        return
-      }
-
       const serverNow = Date.now()
       const capMs = capturedAt.getTime()
       const lower = new Date(entry.started_at).getTime()
       const TEN_MIN_MS = 10 * 60_000
+      const isOpenEntry = entry.status === 'running' || entry.status === 'paused'
+      const isExcludedStatus =
+        entry.status === 'deleted' || entry.status === 'cancelled' || entry.status === 'canceled'
+
+      let upperBound = serverNow
+      if (!isOpenEntry) {
+        const endedMs = entry.ended_at ? new Date(entry.ended_at).getTime() : Number.NaN
+        if (
+          isExcludedStatus ||
+          !Number.isFinite(lower) ||
+          !Number.isFinite(endedMs) ||
+          endedMs < lower ||
+          capMs < lower - TEN_MIN_MS ||
+          capMs > endedMs + TEN_MIN_MS
+        ) {
+          res.status(409).json({
+            error: 'entry_not_open',
+            message: 'Screenshots can only be uploaded for open entries or within a finalized entry window'
+          })
+          return
+        }
+        upperBound = Math.min(endedMs, serverNow)
+      }
+
       if (capMs > serverNow + TEN_MIN_MS || capMs < lower - TEN_MIN_MS) {
         res.status(400).json({
           error: 'invalid_captured_at',
@@ -540,7 +556,7 @@ screenshotsRouter.post(
         return
       }
 
-      const effectiveMs = Math.min(Math.max(capMs, lower), serverNow)
+      const effectiveMs = Math.min(Math.max(capMs, lower), upperBound)
       const effectiveCapturedAt = effectiveMs === capMs ? capturedAt : new Date(effectiveMs)
       if (effectiveMs !== capMs) {
         console.log(

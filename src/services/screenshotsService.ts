@@ -125,6 +125,7 @@ export async function getTimeEntryForScreenshot(entryId: string): Promise<{
   user_id: string | null
   status: string
   started_at: Date
+  ended_at: Date | null
 } | null> {
   const pool = getPool()!
   const res = await pool.query<{
@@ -132,7 +133,10 @@ export async function getTimeEntryForScreenshot(entryId: string): Promise<{
     user_id: string | null
     status: string
     started_at: Date
-  }>(`SELECT id, user_id, status, started_at FROM time_entries WHERE id = $1 LIMIT 1`, [entryId])
+    ended_at: Date | null
+  }>(`SELECT id, user_id, status, started_at, ended_at FROM time_entries WHERE id = $1 LIMIT 1`, [
+    entryId
+  ])
   return res.rows[0] ?? null
 }
 

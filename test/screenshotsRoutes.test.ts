@@ -17,6 +17,13 @@ const MISSING_SHOT_ID = '88888888-8888-4888-8888-888888888888'
 
 const storedShots = new Map<string, any>()
 let customEntryStartedAt: Date | null = null
+let customEntryOverride: {
+  id: string
+  user_id: string | null
+  status: string
+  started_at: Date
+  ended_at: Date | null
+} | null = null
 
 vi.mock('../src/db.js', () => ({
   isUsingMemoryFallback: vi.fn(() => false),
@@ -209,12 +216,16 @@ vi.mock('../src/services/screenshotsService.js', async (importOriginal) => {
       return null
     }),
     getTimeEntryForScreenshot: vi.fn(async (id: string) => {
+      if (customEntryOverride && id === customEntryOverride.id) {
+        return customEntryOverride
+      }
       if (id === ENTRY_ID) {
         return {
           id: ENTRY_ID,
           user_id: EMP_ID,
           status: 'running',
-          started_at: customEntryStartedAt ?? new Date(Date.now() - 10_000)
+          started_at: customEntryStartedAt ?? new Date(Date.now() - 10_000),
+          ended_at: null
         }
       }
       return null
@@ -263,6 +274,7 @@ describe('automatic screenshot routes workflow', () => {
   beforeEach(() => {
     storedShots.clear()
     customEntryStartedAt = null
+    customEntryOverride = null
     adminToken = signAccessToken({ sub: ADMIN_ID, role: 'admin', did: 'dev-admin' }).token
     empToken = signAccessToken({ sub: EMP_ID, role: 'user', did: 'dev-emp' }).token
   })
@@ -604,5 +616,65 @@ describe('automatic screenshot routes workflow', () => {
       .set('Content-Type', 'image/jpeg')
       .send(VALID_JPEG)
     expect(resBadIso.status).toBe(400)
+  })
+
+  it('accepts finalized (stopped) entry within [started_at, ended_at], rejects outside window or deleted, and deduplicates same id', async () => {
+    const now = Date.now()
+    const startedAt = new Date(now - 30 * 60_000)
+    const endedAt = new Date(now - 5 * 60_000)
+
+    customEntryOverride = {
+      id: ENTRY_ID,
+      user_id: EMP_ID,
+      status: 'stopped',
+      started_at: startedAt,
+      ended_at: endedAt
+    }
+
+    const insideShot = '22222222-2222-4222-8222-000000000001'
+    const insideAt = new Date(now - 15 * 60_000).toISOString()
+    const okRes = await request(app)
+      .post(`/api/screenshots/${insideShot}?entry_id=${ENTRY_ID}&captured_at=${encodeURIComponent(insideAt)}`)
+      .set('Authorization', `Bearer ${empToken}`)
+      .set('Content-Type', 'image/jpeg')
+      .send(VALID_JPEG)
+    expect(okRes.status).toBe(201)
+
+    // Same screenshot id uploaded twice -> 200 deduplicated, only 1 stored
+    const dupRes = await request(app)
+      .post(`/api/screenshots/${insideShot}?entry_id=${ENTRY_ID}&captured_at=${encodeURIComponent(insideAt)}`)
+      .set('Authorization', `Bearer ${empToken}`)
+      .set('Content-Type', 'image/jpeg')
+      .send(VALID_JPEG)
+    expect(dupRes.status).toBe(200)
+    expect(dupRes.body.deduplicated).toBe(true)
+
+    // Outside finalized window (> ended_at + 10m) -> 409 entry_not_open
+    const outsideShot = '22222222-2222-4222-8222-000000000002'
+    const outsideAt = new Date(endedAt.getTime() + 11 * 60_000).toISOString()
+    const outsideRes = await request(app)
+      .post(`/api/screenshots/${outsideShot}?entry_id=${ENTRY_ID}&captured_at=${encodeURIComponent(outsideAt)}`)
+      .set('Authorization', `Bearer ${empToken}`)
+      .set('Content-Type', 'image/jpeg')
+      .send(VALID_JPEG)
+    expect(outsideRes.status).toBe(409)
+    expect(outsideRes.body.error).toBe('entry_not_open')
+
+    // Deleted entry -> 409 entry_not_open
+    customEntryOverride = {
+      id: ENTRY_ID,
+      user_id: EMP_ID,
+      status: 'deleted',
+      started_at: startedAt,
+      ended_at: endedAt
+    }
+    const deletedShot = '22222222-2222-4222-8222-000000000003'
+    const deletedRes = await request(app)
+      .post(`/api/screenshots/${deletedShot}?entry_id=${ENTRY_ID}&captured_at=${encodeURIComponent(insideAt)}`)
+      .set('Authorization', `Bearer ${empToken}`)
+      .set('Content-Type', 'image/jpeg')
+      .send(VALID_JPEG)
+    expect(deletedRes.status).toBe(409)
+    expect(deletedRes.body.error).toBe('entry_not_open')
   })
 })
