@@ -187,9 +187,6 @@ screenshotsRouter.post(
         userId: targetUserId,
         requestedBy: req.user.id
       })
-      console.log(
-        `[CAPTURE-DEBUG] POST /api/screenshots/requests targetUserId=${targetUserId} reqUserId=${req.user.id} reqDeviceId=${req.device?.id ?? 'none'} requestId=${request.id} created=${created}`
-      )
       await logScreenshotAccess(null, req.user.id, 'request', request.id)
 
       res.status(created ? 201 : 200).json({
@@ -221,9 +218,6 @@ screenshotsRouter.get(
 
     try {
       const requests = await getPendingScreenshotRequestsForUser(req.user.id)
-      console.log(
-        `[CAPTURE-DEBUG] GET /api/screenshots/requests/pending reqUserId=${req.user.id} reqDeviceId=${req.device?.id ?? 'none'} count=${requests.length} requestIds=${requests.map((r) => r.id).join(',') || 'none'}`
-      )
       res.json({ requests })
     } catch (err) {
       console.error(
@@ -550,7 +544,7 @@ screenshotsRouter.post(
       const effectiveCapturedAt = effectiveMs === capMs ? capturedAt : new Date(effectiveMs)
       if (effectiveMs !== capMs) {
         console.log(
-          `[CAPTURE-DEBUG] Clamped captured_at: original=${capturedAt.toISOString()} clamped=${effectiveCapturedAt.toISOString()} skewMs=${capMs - serverNow}`
+          `[screenshotsRoutes] Clamped captured_at: original=${capturedAt.toISOString()} clamped=${effectiveCapturedAt.toISOString()} skewMs=${capMs - serverNow}`
         )
       }
 
