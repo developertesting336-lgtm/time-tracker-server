@@ -16,6 +16,7 @@ const LIMIT_SHOT_ID = '99999999-9999-4999-8999-999999999999'
 const MISSING_SHOT_ID = '88888888-8888-4888-8888-888888888888'
 
 const storedShots = new Map<string, any>()
+let customEntryStartedAt: Date | null = null
 
 vi.mock('../src/db.js', () => ({
   isUsingMemoryFallback: vi.fn(() => false),
@@ -213,7 +214,7 @@ vi.mock('../src/services/screenshotsService.js', async (importOriginal) => {
           id: ENTRY_ID,
           user_id: EMP_ID,
           status: 'running',
-          started_at: new Date(Date.now() - 10_000)
+          started_at: customEntryStartedAt ?? new Date(Date.now() - 10_000)
         }
       }
       return null
@@ -261,6 +262,7 @@ describe('automatic screenshot routes workflow', () => {
 
   beforeEach(() => {
     storedShots.clear()
+    customEntryStartedAt = null
     adminToken = signAccessToken({ sub: ADMIN_ID, role: 'admin', did: 'dev-admin' }).token
     empToken = signAccessToken({ sub: EMP_ID, role: 'user', did: 'dev-emp' }).token
   })
@@ -528,5 +530,79 @@ describe('automatic screenshot routes workflow', () => {
       .set('Authorization', `Bearer ${empToken}`)
       .send({})
     expect(missingReasonRes.status).toBe(400)
+  })
+
+  it('clamps captured_at within +-10m for +80s/-80s clock skew and rejects >10m skew or invalid ISO with 400', async () => {
+    // 1. Device clock +80s ahead (entry.started_at is 80s in server future)
+    const serverBase = Date.now()
+    customEntryStartedAt = new Date(serverBase + 80_000)
+
+    // Capture at 5s after device start (serverBase + 85s) -> accepted & clamped to serverNow
+    const shot5s = '11111111-1111-4111-8111-000000000005'
+    const before5 = Date.now()
+    const res5 = await request(app)
+      .post(
+        `/api/screenshots/${shot5s}?entry_id=${ENTRY_ID}&captured_at=${encodeURIComponent(new Date(serverBase + 85_000).toISOString())}`
+      )
+      .set('Authorization', `Bearer ${empToken}`)
+      .set('Content-Type', 'image/jpeg')
+      .send(VALID_JPEG)
+    const after5 = Date.now()
+    expect(res5.status).toBe(201)
+    const stored5Ms = new Date(storedShots.get(shot5s).captured_at).getTime()
+    expect(stored5Ms).toBeGreaterThanOrEqual(before5)
+    expect(stored5Ms).toBeLessThanOrEqual(after5)
+
+    // Capture at 20s after device start (serverBase + 100s) -> accepted & clamped to serverNow
+    const shot20s = '11111111-1111-4111-8111-000000000020'
+    const before20 = Date.now()
+    const res20 = await request(app)
+      .post(
+        `/api/screenshots/${shot20s}?entry_id=${ENTRY_ID}&captured_at=${encodeURIComponent(new Date(serverBase + 100_000).toISOString())}`
+      )
+      .set('Authorization', `Bearer ${empToken}`)
+      .set('Content-Type', 'image/jpeg')
+      .send(VALID_JPEG)
+    const after20 = Date.now()
+    expect(res20.status).toBe(201)
+    const stored20Ms = new Date(storedShots.get(shot20s).captured_at).getTime()
+    expect(stored20Ms).toBeGreaterThanOrEqual(before20)
+    expect(stored20Ms).toBeLessThanOrEqual(after20)
+
+    // 2. Device clock -80s behind: accepted (both within window and 80s before lower bound clamped to lower)
+    customEntryStartedAt = new Date(serverBase - 100_000)
+    const shotMinus80 = '11111111-1111-4111-8111-000000000080'
+    const resMinus80 = await request(app)
+      .post(
+        `/api/screenshots/${shotMinus80}?entry_id=${ENTRY_ID}&captured_at=${encodeURIComponent(new Date(serverBase - 180_000).toISOString())}`
+      )
+      .set('Authorization', `Bearer ${empToken}`)
+      .set('Content-Type', 'image/jpeg')
+      .send(VALID_JPEG)
+    expect(resMinus80.status).toBe(201)
+    expect(new Date(storedShots.get(shotMinus80).captured_at).getTime()).toBe(
+      customEntryStartedAt.getTime()
+    )
+
+    // 3. More than 10 minutes off -> 400 invalid_captured_at
+    const shotTooFuture = '11111111-1111-4111-8111-000000000601'
+    const resTooFuture = await request(app)
+      .post(
+        `/api/screenshots/${shotTooFuture}?entry_id=${ENTRY_ID}&captured_at=${encodeURIComponent(new Date(Date.now() + 11 * 60_000).toISOString())}`
+      )
+      .set('Authorization', `Bearer ${empToken}`)
+      .set('Content-Type', 'image/jpeg')
+      .send(VALID_JPEG)
+    expect(resTooFuture.status).toBe(400)
+    expect(resTooFuture.body.error).toBe('invalid_captured_at')
+
+    // 4. Invalid ISO -> 400
+    const shotBadIso = '11111111-1111-4111-8111-000000000999'
+    const resBadIso = await request(app)
+      .post(`/api/screenshots/${shotBadIso}?entry_id=${ENTRY_ID}&captured_at=not-a-date`)
+      .set('Authorization', `Bearer ${empToken}`)
+      .set('Content-Type', 'image/jpeg')
+      .send(VALID_JPEG)
+    expect(resBadIso.status).toBe(400)
   })
 })

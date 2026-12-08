@@ -534,10 +534,11 @@ screenshotsRouter.post(
         return
       }
 
-      const nowMs = Date.now()
+      const serverNow = Date.now()
       const capMs = capturedAt.getTime()
-      const startMs = new Date(entry.started_at).getTime()
-      if (capMs > nowMs + 60_000 || capMs < startMs - 60_000) {
+      const lower = new Date(entry.started_at).getTime()
+      const TEN_MIN_MS = 10 * 60_000
+      if (capMs > serverNow + TEN_MIN_MS || capMs < lower - TEN_MIN_MS) {
         res.status(400).json({
           error: 'invalid_captured_at',
           message: 'captured_at must be within the active entry window and not in the future'
@@ -545,13 +546,21 @@ screenshotsRouter.post(
         return
       }
 
+      const effectiveMs = Math.min(Math.max(capMs, lower), serverNow)
+      const effectiveCapturedAt = effectiveMs === capMs ? capturedAt : new Date(effectiveMs)
+      if (effectiveMs !== capMs) {
+        console.log(
+          `[CAPTURE-DEBUG] Clamped captured_at: original=${capturedAt.toISOString()} clamped=${effectiveCapturedAt.toISOString()} skewMs=${capMs - serverNow}`
+        )
+      }
+
       // 6. Enforce per-user cap under advisory lock, upload to storage, and persist row
-      const storagePath = buildScreenshotStoragePath(req.user.id, capturedAt, screenshotId)
+      const storagePath = buildScreenshotStoragePath(req.user.id, effectiveCapturedAt, screenshotId)
       const outcome = await insertScreenshotWithCapAndUpload({
         id: screenshotId,
         entryId,
         userId: req.user.id,
-        capturedAt,
+        capturedAt: effectiveCapturedAt,
         storagePath,
         sizeBytes: req.body.length,
         width,
