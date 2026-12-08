@@ -549,13 +549,25 @@ export const SCREENSHOT_FAILURE_REASON_MESSAGES: Record<ScreenshotFailureReasonC
   entry_not_synced: 'The active time entry has not synced to the server yet'
 }
 
+export interface ScreenshotFailureDetail {
+  status: number
+  code: string
+}
+
 export async function failScreenshotRequestById(
   id: string,
   userId: string,
-  reason: ScreenshotFailureReasonCode
+  reason: ScreenshotFailureReasonCode,
+  detail?: ScreenshotFailureDetail
 ): Promise<ScreenshotRequestRecord | null> {
   const pool = getPool()!
-  const failureReasonText = SCREENSHOT_FAILURE_REASON_MESSAGES[reason]
+  let failureReasonText = SCREENSHOT_FAILURE_REASON_MESSAGES[reason]
+  if (detail) {
+    const safeCode = detail.code.replace(/[\r\n\t]+/g, ' ').trim().slice(0, 60)
+    failureReasonText = safeCode
+      ? `${failureReasonText} (HTTP ${detail.status} ${safeCode})`
+      : `${failureReasonText} (HTTP ${detail.status})`
+  }
   const res = await pool.query<ScreenshotRequestRecord>(
     `UPDATE screenshot_requests
      SET status = 'failed',

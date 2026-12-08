@@ -174,14 +174,18 @@ vi.mock('../src/services/screenshotsService.js', async (importOriginal) => {
       }
       return null
     }),
-    failScreenshotRequestById: vi.fn(async (id: string, userId: string, reason: 'locked_or_asleep' | 'capture_failed' | 'capture_timeout' | 'upload_timeout' | 'capture_empty' | 'upload_rejected' | 'entry_not_synced') => {
+    failScreenshotRequestById: vi.fn(async (id: string, userId: string, reason: 'locked_or_asleep' | 'capture_failed' | 'capture_timeout' | 'upload_timeout' | 'capture_empty' | 'upload_rejected' | 'entry_not_synced', detail?: { status: number; code: string }) => {
       if (id === REQ_ID && userId === EMP_ID) {
+        const base = actual.SCREENSHOT_FAILURE_REASON_MESSAGES[reason]
+        const failureReason = detail
+          ? `${base} (HTTP ${detail.status} ${detail.code.trim().slice(0, 60)})`
+          : base
         return {
           id: REQ_ID,
           user_id: EMP_ID,
           requested_by: ADMIN_ID,
           status: 'failed',
-          failure_reason: actual.SCREENSHOT_FAILURE_REASON_MESSAGES[reason],
+          failure_reason: failureReason,
           created_at: new Date(),
           expires_at: new Date(Date.now() + 60_000),
           completed_at: new Date(),
@@ -483,6 +487,15 @@ describe('automatic screenshot routes workflow', () => {
       expect(res.body.request.status).toBe('failed')
       expect(res.body.request.failure_reason).toBe(expectedMsg)
     }
+
+    const withDetailRes = await request(app)
+      .post(`/api/screenshots/requests/${REQ_ID}/fail`)
+      .set('Authorization', `Bearer ${empToken}`)
+      .send({ reason: 'upload_rejected', detail: { status: 409, code: 'entry_not_open' } })
+    expect(withDetailRes.status).toBe(200)
+    expect(withDetailRes.body.request.failure_reason).toBe(
+      'The server rejected the screenshot upload (HTTP 409 entry_not_open)'
+    )
 
     const otherUserRes = await request(app)
       .post(`/api/screenshots/requests/${REQ_ID}/fail`)

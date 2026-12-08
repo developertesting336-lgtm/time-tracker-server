@@ -162,7 +162,13 @@ export const FailScreenshotRequestSchema = z.object({
     'capture_empty',
     'upload_rejected',
     'entry_not_synced'
-  ])
+  ]),
+  detail: z
+    .object({
+      status: z.number().int().min(100).max(599),
+      code: z.string().trim().min(1).max(60)
+    })
+    .optional()
 })
 
 export const ListScreenshotsQuerySchema = z.object({

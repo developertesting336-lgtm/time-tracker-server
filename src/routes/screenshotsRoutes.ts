@@ -364,7 +364,8 @@ screenshotsRouter.post(
       const updated = await failScreenshotRequestById(
         idResult.data,
         req.user.id,
-        parsed.data.reason
+        parsed.data.reason,
+        parsed.data.detail
       )
       if (!updated) {
         res.status(404).json({ error: 'Screenshot request not found' })
