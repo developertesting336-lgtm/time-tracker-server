@@ -390,11 +390,10 @@ Admins (`super_admin`, `admin`) manage projects from the Admin **Projects** tab 
 | `GET /api/projects/manage` | `admin`, `manager` (`super_admin` via `admin`) | Paginated management list with `member_count`, `task_count`, `tracked_seconds`. Excludes `is_personal = true` (`personal_*`) projects. |
 | `POST /api/projects` | `admin`, `manager` (`super_admin` via `admin`) | Create project (`CreateProjectModal.tsx`). |
 | `PATCH /api/projects/:id` | `admin` (`super_admin` via `admin`) | Rename project (`EditProjectModal.tsx`). |
-| `POST /api/projects/:id/archive` | `admin` (`super_admin` via `admin`) | Archive project (uses the same underlying archive function as `PATCH` `archived`; writes `audit_logs`). Running timers are not stopped and history stays; archived projects are hidden from start lists and task creation. |
-| `POST /api/projects/:id/restore` | `admin` (`super_admin` via `admin`) | Restore an archived project (same underlying function; writes `audit_logs`). |
-| `DELETE /api/projects/:id` | `admin` (`super_admin` via `admin`) | Permanently delete inside one transaction with `SELECT ... FOR UPDATE` row lock, **only if** the project has `0` `time_entries` and `0` `tasks` (otherwise `409 Conflict`: `"Has time entries or tasks. Archive it instead."`). Personal projects are never deletable; `time_entries.original_project_id` has no FK constraint so the check is re-run after locking. |
+| `DELETE /api/projects/:id` | `admin` (`super_admin` via `admin`) | Permanently delete inside one transaction with `SELECT ... FOR UPDATE` row lock, **only if** the project has `0` `time_entries` and `0` `tasks` (otherwise `409 Conflict`: `"This project has time entries or tasks and cannot be deleted."`). Personal projects are never deletable; `time_entries.original_project_id` has no FK constraint so the check is re-run after locking. |
 
-- **Visibility Scope:** For `admin` with `scope_mode = 'assigned'`, `/manage`, `/archive`, `/restore`, and `DELETE` restrict access to projects created by the admin or having a member who is the admin or assigned to the admin.
+- **Visibility Scope:** For `admin` with `scope_mode = 'assigned'`, `/manage` and `DELETE` restrict access to projects created by the admin or having a member who is the admin or assigned to the admin.
+- **Legacy Compatibility:** `projects.archived_at` remains in the database but is unused; old clients sending `archived`, `include_archived`, or `status` are silently ignored.
 
 ---
 
@@ -414,8 +413,8 @@ Admins (`super_admin`, `admin`) manage projects from the Admin **Projects** tab 
 
 | Method & Path | Allowed Roles | Query / Body Params | Response Shape |
 | :--- | :--- | :--- | :--- |
-| `GET /api/projects/my-summary` | `requireAuth` (any authenticated role; scoped to `req.user.id`) | Query: `from`, `to`, `tz` | `{ items: [{ project_id, project_name, is_personal, archived, entry_count, total_duration_ms, open_entries_count }], grand_total_duration_ms, grand_open_entries_count }` |
-| `GET /api/projects/employee-breakdown` | `requireRole('super_admin', 'admin', 'manager')` | Query: `from`, `to`, `tz`, `user_id`, `project_id`, `limit` (default `10`), `offset` | `{ items: [{ user_id, user_name, user_email, project_id, project_name, archived, entry_count, total_duration_ms, open_entries_count }], total, limit, offset, grand_total_duration_ms, grand_open_entries_count }` |
+| `GET /api/projects/my-summary` | `requireAuth` (any authenticated role; scoped to `req.user.id`) | Query: `from`, `to`, `tz` | `{ items: [{ project_id, project_name, is_personal, entry_count, total_duration_ms, open_entries_count }], grand_total_duration_ms, grand_open_entries_count }` |
+| `GET /api/projects/employee-breakdown` | `requireRole('super_admin', 'admin', 'manager')` | Query: `from`, `to`, `tz`, `user_id`, `project_id`, `limit` (default `10`), `offset` | `{ items: [{ user_id, user_name, user_email, project_id, project_name, entry_count, total_duration_ms, open_entries_count }], total, limit, offset, grand_total_duration_ms, grand_open_entries_count }` |
 | `GET /api/projects/:id/members` | `requireAuth` + `canManageProject` (`super_admin`, `admin`, or project `manager`) | — | `{ members: [...] }` |
 | `POST /api/projects/:id/members` | `requireAuth` + `canManageProject` | Body: `{ user_id, role_in_project }` | `201` `{ member }` |
 | `DELETE /api/projects/:id/members/:userId` | `requireAuth` + `canManageProject` | — | `200` `{ success: true }` |
@@ -425,7 +424,7 @@ Admins (`super_admin`, `admin`) manage projects from the Admin **Projects** tab 
 
 - **Stopped entries only:** `total_duration_ms` sums `duration_ms` only where `status = 'stopped' AND ended_at IS NOT NULL`.
 - **Open entries:** Active/paused entries (`status IN ('running', 'paused') AND ended_at IS NULL`) are counted in `open_entries_count` and `grand_open_entries_count`.
-- **Archived & `personal_*` projects:** Archived projects are **included** in both breakdowns. `personal_*` (`is_personal = true`) projects are **excluded** from `employee-breakdown` but **included** in `my-summary` for the requesting user.
+- **`personal_*` projects:** `personal_*` (`is_personal = true`) projects are **excluded** from `employee-breakdown` but **included** in `my-summary` for the requesting user.
 - **Date range:** `from` and `to` must be provided together (400 `"from and to must be provided together"` if only one is supplied); max range is **366 days**; omitting both returns all-time data. Filtering uses `started_at` with `tz` resolved via `parseUtcDateRange`.
 
 ### 4. Scope Rules
@@ -437,8 +436,6 @@ Admins (`super_admin`, `admin`) manage projects from the Admin **Projects** tab 
 
 ### 5. Members Rules
 
-- **Order of checks:** `canManageProject` (not found `404`, personal project `400`, unauthorized `403`) runs **before** the archived check so unauthorized callers never learn a project's archived state.
-- **Archived projects:** `POST /api/projects/:id/members` rejects archived projects with `409`; `DELETE /api/projects/:id/members/:userId` stays allowed.
 - **Target user & UI limits:** Target user must be active and within an assigned-scope admin's scope (`403` otherwise). Managers cannot manage members from the UI (`ProjectsManageView.tsx` hides the Members action for managers, and `projects:admin*Members` IPCs allow `super_admin` and `admin` only). The UI (`ProjectMembersModal.tsx`) adds members only with `role_in_project = 'member'`.
 
 ### 6. Desktop Main & Preload Layer

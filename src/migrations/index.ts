@@ -507,6 +507,39 @@ export const MIGRATIONS: Migration[] = [
         END IF;
       END $$;
     `
+  },
+  {
+    version: 15,
+    name: 'attendance_schedules',
+    sql: `
+      CREATE TABLE IF NOT EXISTS attendance_schedules (
+        id INT PRIMARY KEY DEFAULT 1 CHECK (id = 1),
+        start_time TIME NOT NULL DEFAULT '09:00',
+        end_time TIME NOT NULL DEFAULT '18:00',
+        grace_minutes INT NOT NULL DEFAULT 15 CHECK (grace_minutes >= 0 AND grace_minutes <= 120),
+        working_days SMALLINT[] NOT NULL DEFAULT '{1,2,3,4,5}'
+          CHECK (cardinality(working_days) BETWEEN 1 AND 7 AND working_days <@ ARRAY[1,2,3,4,5,6,7]::smallint[]),
+        timezone TEXT NOT NULL DEFAULT 'UTC',
+        standard_daily_minutes INT NOT NULL DEFAULT 480 CHECK (standard_daily_minutes >= 30 AND standard_daily_minutes <= 1440),
+        min_entry_seconds INT NOT NULL DEFAULT 60 CHECK (min_entry_seconds >= 0 AND min_entry_seconds <= 3600),
+        updated_by UUID REFERENCES users(id) ON DELETE SET NULL,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        CHECK (start_time < end_time)
+      );
+
+      INSERT INTO attendance_schedules (id) VALUES (1) ON CONFLICT (id) DO NOTHING;
+
+      ALTER TABLE attendance_schedules ENABLE ROW LEVEL SECURITY;
+
+      DO $$ BEGIN
+        IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon') THEN
+          REVOKE ALL ON attendance_schedules FROM anon;
+        END IF;
+        IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticated') THEN
+          REVOKE ALL ON attendance_schedules FROM authenticated;
+        END IF;
+      END $$;
+    `
   }
 ]
 
