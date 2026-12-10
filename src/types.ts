@@ -2,7 +2,7 @@
 // Zod schemas and TypeScript models for the Time Tracker sync server.
 
 import { z } from 'zod'
-import { isValidTimeZone } from './services/reportsService.js'
+import { isValidTimeZone } from './utils/timezone.js'
 
 export const RegisterDeviceSchema = z.object({
   device_name: z.string().min(1, 'device_name is required'),

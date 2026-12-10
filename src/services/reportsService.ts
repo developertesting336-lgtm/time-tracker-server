@@ -19,14 +19,8 @@ export interface ReportFilter {
   offset: number
 }
 
-export function isValidTimeZone(tz: string): boolean {
-  try {
-    Intl.DateTimeFormat(undefined, { timeZone: tz })
-    return true
-  } catch {
-    return false
-  }
-}
+import { isValidTimeZone } from '../utils/timezone.js'
+export { isValidTimeZone }
 
 function zonedWallTimeToUtc(
   year: number,

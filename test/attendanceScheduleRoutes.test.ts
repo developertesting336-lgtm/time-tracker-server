@@ -220,7 +220,11 @@ describe('attendanceRoutes schedule GET/PUT', () => {
       { ...VALID_PAYLOAD, working_days: [] },
       { ...VALID_PAYLOAD, working_days: [1, 1, 2] },
       { ...VALID_PAYLOAD, grace_minutes: -1 },
-      { ...VALID_PAYLOAD, grace_minutes: 121 }
+      { ...VALID_PAYLOAD, grace_minutes: 121 },
+      { ...VALID_PAYLOAD, standard_daily_minutes: 29 },
+      { ...VALID_PAYLOAD, standard_daily_minutes: 1441 },
+      { ...VALID_PAYLOAD, min_entry_seconds: -1 },
+      { ...VALID_PAYLOAD, min_entry_seconds: 3601 }
     ]
 
     for (const body of badCases) {
