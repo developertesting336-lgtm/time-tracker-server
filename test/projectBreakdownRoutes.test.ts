@@ -28,7 +28,6 @@ const mockGetMyProjectSummary = vi.fn(async () => ({
       project_id: 'proj_1',
       project_name: 'E-commerce development',
       is_personal: false,
-      archived: false,
       entry_count: 2,
       open_entries_count: 1,
       total_duration_ms: 12000000
@@ -50,7 +49,6 @@ const mockGetEmployeeProjectBreakdown = vi.fn(async () => ({
       user_email: 'user@example.com',
       project_id: 'proj_1',
       project_name: 'E-commerce development',
-      archived: false,
       entry_count: 2,
       open_entries_count: 0,
       total_duration_ms: 12000000

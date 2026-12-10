@@ -1,5 +1,5 @@
 // server/src/routes/projectsAdminRoutes.ts
-// Admin project management routes: paginated list (/manage), archive, restore, and delete.
+// Admin project management routes: paginated list (/manage), breakdown reports, and delete.
 
 import { Router, Response } from 'express'
 import { z } from 'zod'
@@ -8,8 +8,7 @@ import { AuthenticatedRequest, requireAuth, requireRole } from '../middleware/au
 import {
   deleteProject,
   listManagedProjects,
-  ProjectAdminServiceError,
-  setProjectArchived
+  ProjectAdminServiceError
 } from '../services/projectsAdminService.js'
 import {
   getEmployeeProjectBreakdown,
@@ -23,7 +22,6 @@ export const projectsAdminRouter = Router()
 
 const ManageProjectsQuerySchema = z.object({
   q: z.string().trim().max(120).optional(),
-  status: z.enum(['active', 'archived', 'all']).default('active'),
   limit: z.coerce.number().int().min(1).max(100).default(25),
   offset: z.coerce.number().int().min(0).default(0)
 })
@@ -148,61 +146,12 @@ projectsAdminRouter.get(
         viewerRole: req.user!.role,
         viewerScopeMode: req.user!.scope_mode ?? 'all',
         q: parsed.data.q,
-        status: parsed.data.status,
         limit: parsed.data.limit,
         offset: parsed.data.offset
       })
       res.json(result)
     } catch (err) {
       handleServiceError(res, err, 'Failed to list managed projects')
-    }
-  }
-)
-
-projectsAdminRouter.post(
-  '/projects/:id/archive',
-  requireAuth,
-  requireRole('admin'),
-  async (req: AuthenticatedRequest, res: Response): Promise<void> => {
-    if (isUsingMemoryFallback()) {
-      res.status(503).json({ error: 'Project management requires PostgreSQL' })
-      return
-    }
-    try {
-      const project = await setProjectArchived({
-        projectId: req.params.id,
-        archived: true,
-        actorId: req.user!.id,
-        actorRole: req.user!.role,
-        actorScopeMode: req.user!.scope_mode ?? 'all'
-      })
-      res.json({ project })
-    } catch (err) {
-      handleServiceError(res, err, 'Failed to archive project')
-    }
-  }
-)
-
-projectsAdminRouter.post(
-  '/projects/:id/restore',
-  requireAuth,
-  requireRole('admin'),
-  async (req: AuthenticatedRequest, res: Response): Promise<void> => {
-    if (isUsingMemoryFallback()) {
-      res.status(503).json({ error: 'Project management requires PostgreSQL' })
-      return
-    }
-    try {
-      const project = await setProjectArchived({
-        projectId: req.params.id,
-        archived: false,
-        actorId: req.user!.id,
-        actorRole: req.user!.role,
-        actorScopeMode: req.user!.scope_mode ?? 'all'
-      })
-      res.json({ project })
-    } catch (err) {
-      handleServiceError(res, err, 'Failed to restore project')
     }
   }
 )

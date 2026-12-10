@@ -537,9 +537,8 @@ export async function upsertTimeEntries(
               id: string
               is_personal: boolean
               owner_id: string | null
-              archived_at: Date | null
             }>(
-              `SELECT id, is_personal, owner_id, archived_at FROM projects WHERE id = $1 LIMIT 1`,
+              `SELECT id, is_personal, owner_id FROM projects WHERE id = $1 LIMIT 1`,
               [effectiveProjectId]
             )
             const proj = projRes.rows[0]
@@ -553,8 +552,6 @@ export async function upsertTimeEntries(
                 effectiveProjectId = userPersonalProjectId
                 flagReason = 'invalid_personal'
               }
-            } else if (proj.archived_at !== null) {
-              flagReason = 'archived'
             } else {
               const memberRes = await client.query(
                 `SELECT 1 FROM project_members WHERE project_id = $1 AND user_id = $2 LIMIT 1`,
@@ -1259,25 +1256,20 @@ export interface UserProjectItem {
   id: string
   name: string
   is_personal: boolean
-  archived: boolean
   my_role: string | null
   updated_at: Date
 }
 
-export async function getProjectsForUser(
-  userId: string,
-  includeArchived: boolean = false
-): Promise<UserProjectItem[]> {
+export async function getProjectsForUser(userId: string): Promise<UserProjectItem[]> {
   if (!pool) return []
-  const archivedFilter = includeArchived ? '' : 'AND p.archived_at IS NULL'
   const res = await pool.query<UserProjectItem>(
-    `SELECT p.id, p.name, p.is_personal, (p.archived_at IS NOT NULL) AS archived,
+    `SELECT p.id, p.name, p.is_personal,
             CASE WHEN p.is_personal THEN 'owner' ELSE pm.role_in_project END AS my_role,
             p.updated_at
      FROM projects p
      LEFT JOIN project_members pm ON pm.project_id = p.id AND pm.user_id = $1
      WHERE (p.is_personal = true AND p.owner_id = $1)
-        OR (p.is_personal = false AND pm.user_id IS NOT NULL ${archivedFilter})
+        OR (p.is_personal = false AND pm.user_id IS NOT NULL)
      ORDER BY p.is_personal DESC, p.name ASC`,
     [userId]
   )
@@ -1287,7 +1279,7 @@ export async function getProjectsForUser(
 export async function getAllProjectsForAdmin(): Promise<UserProjectItem[]> {
   if (!pool) return []
   const res = await pool.query<UserProjectItem>(
-    `SELECT id, name, is_personal, (archived_at IS NOT NULL) AS archived,
+    `SELECT id, name, is_personal,
             NULL::text AS my_role, updated_at
      FROM projects
      ORDER BY is_personal DESC, name ASC`
@@ -1300,13 +1292,12 @@ export async function getProjectById(projectId: string): Promise<{
   name: string
   owner_id: string | null
   is_personal: boolean
-  archived_at: Date | null
   created_by: string | null
   updated_at: Date
 } | null> {
   if (!pool) return null
   const res = await pool.query(
-    `SELECT id, name, owner_id, is_personal, archived_at, created_by, updated_at
+    `SELECT id, name, owner_id, is_personal, created_by, updated_at
      FROM projects WHERE id = $1 LIMIT 1`,
     [projectId]
   )
@@ -1329,7 +1320,7 @@ export async function isProjectNameTaken(name: string, excludeProjectId?: string
   if (!pool) return false
   const res = await pool.query<{ id: string }>(
     `SELECT id FROM projects
-     WHERE is_personal = false AND archived_at IS NULL AND lower(name) = lower($1)
+     WHERE is_personal = false AND lower(name) = lower($1)
        AND ($2::varchar IS NULL OR id <> $2)
      LIMIT 1`,
     [name.trim(), excludeProjectId ?? null]
@@ -1346,7 +1337,7 @@ export async function createProjectWithManager(name: string, creatorUserId: stri
     const projRes = await client.query(
       `INSERT INTO projects (id, name, is_personal, created_by, updated_at)
        VALUES ($1, $2, false, $3, NOW())
-       RETURNING id, name, is_personal, (archived_at IS NOT NULL) AS archived, updated_at`,
+       RETURNING id, name, is_personal, updated_at`,
       [id, name.trim(), creatorUserId]
     )
     await client.query(
@@ -1370,23 +1361,15 @@ export async function createProjectWithManager(name: string, creatorUserId: stri
 
 export async function updateProjectById(
   projectId: string,
-  updates: { name?: string; archived?: boolean }
+  updates: { name?: string }
 ) {
   if (!pool) throw new Error('PostgreSQL is required')
-  const archivedClause =
-    updates.archived === true
-      ? 'archived_at = NOW()'
-      : updates.archived === false
-        ? 'archived_at = NULL'
-        : 'archived_at = archived_at'
-
   const res = await pool.query(
     `UPDATE projects
      SET name = COALESCE($2, name),
-         ${archivedClause},
          updated_at = NOW()
      WHERE id = $1
-     RETURNING id, name, is_personal, (archived_at IS NOT NULL) AS archived, updated_at`,
+     RETURNING id, name, is_personal, updated_at`,
     [projectId, updates.name?.trim() ?? null]
   )
   return res.rows[0] || null

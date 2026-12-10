@@ -43,24 +43,23 @@ const AssignableUsersQuerySchema = z.object({
 async function canManageProject(
   req: AuthenticatedRequest,
   projectId: string
-): Promise<{ allowed: boolean; notFound?: boolean; isPersonal?: boolean; isArchived?: boolean }> {
+): Promise<{ allowed: boolean; notFound?: boolean; isPersonal?: boolean }> {
   const project = await getProjectById(projectId)
   if (!project) return { allowed: false, notFound: true }
   if (project.is_personal) return { allowed: false, isPersonal: true }
-  const isArchived = Boolean(project.archived_at)
-  if (req.user?.role === 'super_admin') return { allowed: true, isArchived }
+  if (req.user?.role === 'super_admin') return { allowed: true }
   if (req.user?.role === 'admin') {
     if (req.user.scope_mode === 'assigned') {
       const inScope = await canAssignedAdminAccessProject(req.user.id, project.id, project.created_by)
-      return { allowed: inScope, isArchived }
+      return { allowed: inScope }
     }
-    return { allowed: true, isArchived }
+    return { allowed: true }
   }
   if (req.user?.role === 'manager') {
     const memberRole = await getProjectMemberRole(projectId, req.user.id)
-    if (memberRole === 'manager') return { allowed: true, isArchived }
+    if (memberRole === 'manager') return { allowed: true }
   }
-  return { allowed: false, isArchived }
+  return { allowed: false }
 }
 
 projectsRouter.get('/projects/mine', requireAuth, async (req: AuthenticatedRequest, res: Response): Promise<void> => {
@@ -74,8 +73,7 @@ projectsRouter.get('/projects/mine', requireAuth, async (req: AuthenticatedReque
   }
 
   try {
-    const includeArchived = req.query.include_archived === 'true'
-    const projects = await getProjectsForUser(req.user.id, includeArchived)
+    const projects = await getProjectsForUser(req.user.id)
     res.json({ projects })
   } catch (err) {
     console.error('[projectsRoutes] /projects/mine error:', err instanceof Error ? err.message : String(err))
@@ -97,7 +95,7 @@ projectsRouter.get('/projects', requireAuth, async (req: AuthenticatedRequest, r
       return
     }
 
-    const projects = await getProjectsForUser(req.user.id, false)
+    const projects = await getProjectsForUser(req.user.id)
     res.json({ projects })
   } catch (err) {
     console.error('[projectsRoutes] /projects error:', err instanceof Error ? err.message : String(err))
@@ -160,7 +158,7 @@ projectsRouter.patch('/projects/:id', requireAuth, async (req: AuthenticatedRequ
       return
     }
     if (access.isPersonal) {
-      res.status(400).json({ error: 'Personal projects cannot be modified or archived' })
+      res.status(400).json({ error: 'Personal projects cannot be modified' })
       return
     }
     if (!access.allowed) {
@@ -296,10 +294,6 @@ projectsRouter.post('/projects/:id/members', requireAuth, async (req: Authentica
     }
     if (!access.allowed) {
       res.status(403).json({ error: 'Forbidden: requires admin or project manager' })
-      return
-    }
-    if (access.isArchived) {
-      res.status(409).json({ error: 'Cannot add members to an archived project' })
       return
     }
 

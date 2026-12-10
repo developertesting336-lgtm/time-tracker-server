@@ -46,44 +46,37 @@ vi.mock('../src/db.js', () => ({
   touchDevice: vi.fn(async () => {}),
   getAllProjects: vi.fn(async () => [{ id: 'proj_internal', name: 'Internal Tools' }]),
   getAllProjectsForAdmin: vi.fn(async () => [
-    { id: 'proj_internal', name: 'Internal Tools', is_personal: false, archived: false, my_role: null }
+    { id: 'proj_internal', name: 'Internal Tools', is_personal: false, my_role: null }
   ]),
   getProjectsForUser: vi.fn(async () => [
-    { id: 'proj_internal', name: 'Internal Tools', is_personal: false, archived: false, my_role: 'member' }
+    { id: 'proj_internal', name: 'Internal Tools', is_personal: false, my_role: 'member' }
   ])
+}))
+
+const mockListManagedProjects = vi.fn(async () => ({
+  total: 1,
+  limit: 25,
+  offset: 0,
+  items: [
+    {
+      id: 'proj_internal',
+      name: 'Internal Tools',
+      is_personal: false,
+      created_by: ROLE_IDS.admin,
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+      member_count: 2,
+      task_count: 1,
+      tracked_seconds: 3600
+    }
+  ]
 }))
 
 vi.mock('../src/services/projectsAdminService.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/services/projectsAdminService.js')>()
   return {
     ...actual,
-    listManagedProjects: vi.fn(async () => ({
-      total: 1,
-      limit: 25,
-      offset: 0,
-      items: [
-        {
-          id: 'proj_internal',
-          name: 'Internal Tools',
-          is_personal: false,
-          archived: false,
-          archived_at: null,
-          created_by: ROLE_IDS.admin,
-          created_at: new Date().toISOString(),
-          updated_at: new Date().toISOString(),
-          member_count: 2,
-          task_count: 1,
-          tracked_seconds: 3600
-        }
-      ]
-    })),
-    setProjectArchived: vi.fn(async ({ projectId, archived }) => ({
-      id: projectId,
-      name: 'Internal Tools',
-      is_personal: false,
-      archived,
-      updated_at: new Date().toISOString()
-    })),
+    listManagedProjects: (...args: unknown[]) => mockListManagedProjects(...(args as [])),
     deleteProject: vi.fn(async ({ projectId }) => ({ deleted: true, id: projectId }))
   }
 })
@@ -104,38 +97,49 @@ describe('projectsAdminRoutes role matrix and compatibility', () => {
     mockIsUsingMemoryFallback.mockReturnValue(false)
   })
 
-  it('enforces role matrix across /projects/manage, /archive, /restore, and DELETE', async () => {
+  it('enforces role matrix across /projects/manage and DELETE, and returns 404 for removed /archive and /restore', async () => {
     const app = createApp()
 
     // user -> 403 everywhere
     const userTok = tokenFor('user')
     expect((await request(app).get('/api/projects/manage').set('Authorization', `Bearer ${userTok}`)).status).toBe(403)
-    expect((await request(app).post('/api/projects/proj_1/archive').set('Authorization', `Bearer ${userTok}`)).status).toBe(403)
-    expect((await request(app).post('/api/projects/proj_1/restore').set('Authorization', `Bearer ${userTok}`)).status).toBe(403)
     expect((await request(app).delete('/api/projects/proj_1').set('Authorization', `Bearer ${userTok}`)).status).toBe(403)
 
-    // manager -> 200 on /manage, 403 on mutations
+    // manager -> 200 on /manage, 403 on DELETE
     const mgrTok = tokenFor('manager')
     const mgrList = await request(app).get('/api/projects/manage').set('Authorization', `Bearer ${mgrTok}`)
     expect(mgrList.status).toBe(200)
     expect(mgrList.body.items).toHaveLength(1)
-    expect((await request(app).post('/api/projects/proj_1/archive').set('Authorization', `Bearer ${mgrTok}`)).status).toBe(403)
-    expect((await request(app).post('/api/projects/proj_1/restore').set('Authorization', `Bearer ${mgrTok}`)).status).toBe(403)
     expect((await request(app).delete('/api/projects/proj_1').set('Authorization', `Bearer ${mgrTok}`)).status).toBe(403)
 
-    // admin -> 200 on all
+    // admin -> 200 on /manage and DELETE, 404 on removed /archive and /restore
     const adminTok = tokenFor('admin')
     expect((await request(app).get('/api/projects/manage').set('Authorization', `Bearer ${adminTok}`)).status).toBe(200)
-    expect((await request(app).post('/api/projects/proj_1/archive').set('Authorization', `Bearer ${adminTok}`)).status).toBe(200)
-    expect((await request(app).post('/api/projects/proj_1/restore').set('Authorization', `Bearer ${adminTok}`)).status).toBe(200)
     expect((await request(app).delete('/api/projects/proj_1').set('Authorization', `Bearer ${adminTok}`)).status).toBe(200)
+    expect((await request(app).post('/api/projects/proj_1/archive').set('Authorization', `Bearer ${adminTok}`)).status).toBe(404)
+    expect((await request(app).post('/api/projects/proj_1/restore').set('Authorization', `Bearer ${adminTok}`)).status).toBe(404)
 
-    // super_admin -> 200 on all
+    // super_admin -> 200 on /manage and DELETE
     const saTok = tokenFor('super_admin')
     expect((await request(app).get('/api/projects/manage').set('Authorization', `Bearer ${saTok}`)).status).toBe(200)
-    expect((await request(app).post('/api/projects/proj_1/archive').set('Authorization', `Bearer ${saTok}`)).status).toBe(200)
-    expect((await request(app).post('/api/projects/proj_1/restore').set('Authorization', `Bearer ${saTok}`)).status).toBe(200)
     expect((await request(app).delete('/api/projects/proj_1').set('Authorization', `Bearer ${saTok}`)).status).toBe(200)
+  })
+
+  it('silently ignores legacy status query param on GET /api/projects/manage', async () => {
+    const app = createApp()
+    const adminTok = tokenFor('admin')
+    const res = await request(app)
+      .get('/api/projects/manage?status=archived&limit=10&offset=0')
+      .set('Authorization', `Bearer ${adminTok}`)
+    expect(res.status).toBe(200)
+    expect(mockListManagedProjects).toHaveBeenLastCalledWith({
+      viewerId: ROLE_IDS.admin,
+      viewerRole: 'admin',
+      viewerScopeMode: 'all',
+      q: undefined,
+      limit: 10,
+      offset: 0
+    })
   })
 
   it('keeps existing GET /api/projects and GET /api/projects/mine behavior intact', async () => {
@@ -163,8 +167,6 @@ describe('projectsAdminRoutes role matrix and compatibility', () => {
     const adminTok = tokenFor('admin')
 
     expect((await request(app).get('/api/projects/manage').set('Authorization', `Bearer ${adminTok}`)).status).toBe(503)
-    expect((await request(app).post('/api/projects/proj_1/archive').set('Authorization', `Bearer ${adminTok}`)).status).toBe(503)
-    expect((await request(app).post('/api/projects/proj_1/restore').set('Authorization', `Bearer ${adminTok}`)).status).toBe(503)
     expect((await request(app).delete('/api/projects/proj_1').set('Authorization', `Bearer ${adminTok}`)).status).toBe(503)
   })
 })

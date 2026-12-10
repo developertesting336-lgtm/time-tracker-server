@@ -797,7 +797,7 @@ describe('PostgreSQL Migrations (real Postgres)', () => {
     expect(Number(personalCheck.rows[0].p_count)).toBe(5)
   }, 45_000)
 
-  it('enforces project/member RBAC, Personal project isolation, last-manager rule, and archive filtering', async () => {
+  it('enforces project/member RBAC, Personal project isolation, and last-manager rule', async () => {
     const app = createApp()
     const pw = 'Project-Rbac-Test-Password-123!'
     await seedDevUsers(pw)
@@ -887,33 +887,15 @@ describe('PostgreSQL Migrations (real Postgres)', () => {
       .set('Authorization', `Bearer ${mgrLogin.body.access_token}`)
     expect(removeLastMgr.status).toBe(400)
 
-    // Personal projects cannot be modified/archived -> 400
+    // Personal projects cannot be modified -> 400
     const patchPersonal = await request(app)
       .patch(`/api/projects/personal_${empLogin.body.user.id}`)
       .set('Authorization', `Bearer ${adminLogin.body.access_token}`)
-      .send({ archived: true })
+      .send({ name: 'Renamed Personal' })
     expect(patchPersonal.status).toBe(400)
-
-    // Archive Alpha -> excluded from /mine by default, included with ?include_archived=true
-    const archiveAlpha = await request(app)
-      .patch(`/api/projects/${alphaId}`)
-      .set('Authorization', `Bearer ${mgrLogin.body.access_token}`)
-      .send({ archived: true })
-    expect(archiveAlpha.status).toBe(200)
-    expect(archiveAlpha.body.project.archived).toBe(true)
-
-    const empMineAfterArchive = await request(app)
-      .get('/api/projects/mine')
-      .set('Authorization', `Bearer ${empLogin.body.access_token}`)
-    expect(empMineAfterArchive.body.projects.map((p: any) => p.id)).not.toContain(alphaId)
-
-    const empMineInclArchived = await request(app)
-      .get('/api/projects/mine?include_archived=true')
-      .set('Authorization', `Bearer ${empLogin.body.access_token}`)
-    expect(empMineInclArchived.body.projects.map((p: any) => p.id)).toContain(alphaId)
   }, 45_000)
 
-  it('flags unknown, invalid_personal, not_assigned, and archived projects on push without rejecting, re-evaluates on upsert, and preserves legacy token', async () => {
+  it('flags unknown, invalid_personal, and not_assigned projects on push without rejecting, re-evaluates on upsert, and preserves legacy token', async () => {
     const app = createApp()
     const pw = 'Push-Flag-Test-Password-123!'
     await seedDevUsers(pw)
@@ -929,22 +911,12 @@ describe('PostgreSQL Migrations (real Postgres)', () => {
       device: { name: 'FlagEmp' }
     })
 
-    // Create active project (unassigned to employee initially) and archived project
+    // Create active project (unassigned to employee initially)
     const activeProjRes = await request(app)
       .post('/api/projects')
       .set('Authorization', `Bearer ${adminLogin.body.access_token}`)
       .send({ name: 'Unassigned Active' })
     const activeProjId = activeProjRes.body.project.id as string
-
-    const archProjRes = await request(app)
-      .post('/api/projects')
-      .set('Authorization', `Bearer ${adminLogin.body.access_token}`)
-      .send({ name: 'Archived Target' })
-    const archProjId = archProjRes.body.project.id as string
-    await request(app)
-      .patch(`/api/projects/${archProjId}`)
-      .set('Authorization', `Bearer ${adminLogin.body.access_token}`)
-      .send({ archived: true })
 
     const makeEntry = (id: string, projectId: string | null, updatedAt = '2026-11-26T10:00:00.000Z') => ({
       id,
@@ -961,7 +933,6 @@ describe('PostgreSQL Migrations (real Postgres)', () => {
     const eUnknown = crypto.randomUUID()
     const eInvalidPers = crypto.randomUUID()
     const eNotAssigned = crypto.randomUUID()
-    const eArchived = crypto.randomUUID()
     const eOwnPersonal = crypto.randomUUID()
 
     const pushRes = await request(app)
@@ -972,19 +943,17 @@ describe('PostgreSQL Migrations (real Postgres)', () => {
           makeEntry(eUnknown, 'proj_does_not_exist'),
           makeEntry(eInvalidPers, `personal_${adminLogin.body.user.id}`),
           makeEntry(eNotAssigned, activeProjId),
-          makeEntry(eArchived, archProjId),
           makeEntry(eOwnPersonal, `personal_${empLogin.body.user.id}`)
         ]
       })
 
     expect(pushRes.status).toBe(200)
-    expect(pushRes.body.accepted_ids).toHaveLength(5)
+    expect(pushRes.body.accepted_ids).toHaveLength(4)
     expect(pushRes.body.rejected).toHaveLength(0)
     expect(pushRes.body.flagged).toEqual([
       { id: eUnknown, reason: 'unknown_project' },
       { id: eInvalidPers, reason: 'invalid_personal' },
-      { id: eNotAssigned, reason: 'not_assigned' },
-      { id: eArchived, reason: 'archived' }
+      { id: eNotAssigned, reason: 'not_assigned' }
     ])
 
     // Flagged entries endpoint on activeProjId shows eNotAssigned
