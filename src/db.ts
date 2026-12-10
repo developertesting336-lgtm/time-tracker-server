@@ -3,7 +3,14 @@
 
 import pg from 'pg'
 import crypto from 'crypto'
-import { DeviceRecord, InputBucketWire, RefreshTokenRecord, TimeEntryWire, UserRecord } from './types.js'
+import {
+  DeviceRecord,
+  InputBucketWire,
+  RefreshTokenRecord,
+  TaskSessionWire,
+  TimeEntryWire,
+  UserRecord
+} from './types.js'
 import { runMigrations } from './migrations/index.js'
 
 const { Pool } = pg
@@ -498,6 +505,21 @@ export async function upsertTimeEntries(
       }
     }
 
+    let validTaskIds: Set<string> | null = null
+    if (userId) {
+      const requestedTaskIds = Array.from(
+        new Set(entries.map((e) => e.task_id).filter((id): id is string => typeof id === 'string' && id.length > 0))
+      )
+      if (requestedTaskIds.length > 0) {
+        const taskRes = await client.query<{ id: string }>(
+          `SELECT id FROM tasks WHERE id = ANY($1::uuid[]) AND assignee_id = $2`,
+          [requestedTaskIds, userId]
+        )
+        validTaskIds = new Set(taskRes.rows.map((r) => r.id))
+      }
+    }
+    const tasksToActivate = new Set<string>()
+
     for (const entry of entries) {
       await client.query('SAVEPOINT sp_entry')
       try {
@@ -553,16 +575,20 @@ export async function upsertTimeEntries(
           }
         }
 
+        const effectiveTaskId =
+          entry.task_id && validTaskIds && validTaskIds.has(entry.task_id) ? entry.task_id : null
+
         // Upsert time_entry with updated_at guard
         await client.query(
           `INSERT INTO time_entries (
-            id, device_id, user_id, project_id, started_at, ended_at,
+            id, device_id, user_id, project_id, task_id, started_at, ended_at,
             duration_ms, accumulated_ms, status, pause_reason,
             idle_seconds, original_project_id, flag_reason, flagged_at, updated_at
-          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
           ON CONFLICT (id) DO UPDATE SET
             user_id = COALESCE(EXCLUDED.user_id, time_entries.user_id),
             project_id = EXCLUDED.project_id,
+            task_id = EXCLUDED.task_id,
             started_at = EXCLUDED.started_at,
             ended_at = EXCLUDED.ended_at,
             duration_ms = EXCLUDED.duration_ms,
@@ -580,6 +606,7 @@ export async function upsertTimeEntries(
             deviceId,
             userId,
             effectiveProjectId,
+            effectiveTaskId,
             entry.started_at,
             entry.ended_at,
             entry.duration_ms || 0,
@@ -593,7 +620,6 @@ export async function upsertTimeEntries(
             entry.updated_at
           ]
         )
-
         // Upsert child activity_segments
         if (entry.activity_segments && entry.activity_segments.length > 0) {
           for (const seg of entry.activity_segments) {
@@ -613,6 +639,9 @@ export async function upsertTimeEntries(
 
         await client.query('RELEASE SAVEPOINT sp_entry')
         accepted_ids.push(entry.id)
+        if (effectiveTaskId) {
+          tasksToActivate.add(effectiveTaskId)
+        }
         if (flagReason) {
           flagged.push({ id: entry.id, reason: flagReason })
         }
@@ -624,6 +653,15 @@ export async function upsertTimeEntries(
           error: entryErr instanceof Error ? entryErr.message : String(entryErr)
         })
       }
+    }
+
+    if (tasksToActivate.size > 0) {
+      await client.query(
+        `UPDATE tasks
+         SET status = 'in_progress', updated_at = NOW()
+         WHERE id = ANY($1::uuid[]) AND status = 'pending'`,
+        [Array.from(tasksToActivate)]
+      )
     }
 
     // Process input_buckets after entries in the same transaction, each in its own savepoint.
@@ -690,6 +728,98 @@ export async function upsertTimeEntries(
     rejected,
     flagged,
     ...(inputBuckets !== undefined ? { accepted_input_bucket_ids, rejected_input_buckets } : {})
+  }
+}
+
+/**
+ * Isolated task_sessions upsert: runs in its own transaction AFTER entry sync commits.
+ * Invalid sessions are dropped without rejecting the batch.
+ */
+export async function upsertTaskSessions(
+  sessions: TaskSessionWire[],
+  userId: string | null = null
+): Promise<{ accepted_session_ids: string[]; rejected_session_ids: string[] }> {
+  if (useMemoryFallback || !pool || !userId || sessions.length === 0) {
+    return { accepted_session_ids: [], rejected_session_ids: [] }
+  }
+
+  const client = await pool.connect()
+  const accepted_session_ids: string[] = []
+  const rejected_session_ids: string[] = []
+  try {
+    await client.query('BEGIN')
+
+    const requestedTaskIds = Array.from(new Set(sessions.map((s) => s.task_id)))
+    const taskRes = await client.query<{ id: string }>(
+      `SELECT id FROM tasks WHERE id = ANY($1::uuid[]) AND assignee_id = $2`,
+      [requestedTaskIds, userId]
+    )
+    const validTaskIds = new Set(taskRes.rows.map((r) => r.id))
+    const tasksToActivate = new Set<string>()
+
+    for (const s of sessions) {
+      if (!validTaskIds.has(s.task_id)) {
+        rejected_session_ids.push(s.id)
+        continue
+      }
+      const startMs = new Date(s.started_at).getTime()
+      const endMs = new Date(s.ended_at).getTime()
+      if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs < startMs) {
+        rejected_session_ids.push(s.id)
+        continue
+      }
+
+      const timestampSeconds = Math.max(0, Math.floor((endMs - startMs) / 1000))
+      const clampedActiveSeconds = Math.min(
+        Math.max(0, Math.trunc(s.active_seconds)),
+        timestampSeconds
+      )
+
+      const upsertRes = await client.query<{ id: string }>(
+        `INSERT INTO task_sessions (
+          id, task_id, user_id, time_entry_id, started_at, ended_at, active_seconds
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7)
+        ON CONFLICT (id) DO UPDATE SET
+          time_entry_id = EXCLUDED.time_entry_id,
+          started_at = EXCLUDED.started_at,
+          ended_at = EXCLUDED.ended_at,
+          active_seconds = EXCLUDED.active_seconds
+        WHERE task_sessions.user_id = EXCLUDED.user_id
+        RETURNING id`,
+        [
+          s.id,
+          s.task_id,
+          userId,
+          s.time_entry_id ?? null,
+          s.started_at,
+          s.ended_at,
+          clampedActiveSeconds
+        ]
+      )
+      if ((upsertRes.rowCount ?? 0) > 0) {
+        accepted_session_ids.push(s.id)
+        tasksToActivate.add(s.task_id)
+      } else {
+        rejected_session_ids.push(s.id)
+      }
+    }
+
+    if (tasksToActivate.size > 0) {
+      await client.query(
+        `UPDATE tasks
+         SET status = 'in_progress', updated_at = NOW()
+         WHERE id = ANY($1::uuid[]) AND status = 'pending'`,
+        [Array.from(tasksToActivate)]
+      )
+    }
+
+    await client.query('COMMIT')
+    return { accepted_session_ids, rejected_session_ids }
+  } catch (err) {
+    await client.query('ROLLBACK')
+    throw err
+  } finally {
+    client.release()
   }
 }
 

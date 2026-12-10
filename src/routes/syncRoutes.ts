@@ -3,7 +3,7 @@
 
 import { Router, Response } from 'express'
 import { SyncPushSchema } from '../types.js'
-import { upsertTimeEntries } from '../db.js'
+import { upsertTaskSessions, upsertTimeEntries } from '../db.js'
 import { requireAuth, AuthenticatedRequest } from '../middleware/auth.js'
 
 export const syncRouter = Router()
@@ -21,7 +21,7 @@ syncRouter.post('/push', requireAuth, async (req: AuthenticatedRequest, res: Res
     return
   }
 
-  const { entries, input_buckets } = parseResult.data
+  const { entries, input_buckets, task_sessions } = parseResult.data
   const deviceId = req.device!.id
   const userId = req.user?.id ?? req.device?.user_id ?? null
 
@@ -37,6 +37,19 @@ syncRouter.post('/push', requireAuth, async (req: AuthenticatedRequest, res: Res
       responseBody.accepted_input_bucket_ids = result.accepted_input_bucket_ids ?? []
       responseBody.rejected_input_buckets = result.rejected_input_buckets ?? []
     }
+
+    if (task_sessions !== undefined) {
+      try {
+        const sessionRes = await upsertTaskSessions(task_sessions, userId)
+        responseBody.accepted_session_ids = sessionRes.accepted_session_ids
+        responseBody.rejected_session_ids = sessionRes.rejected_session_ids
+      } catch (sessionErr) {
+        console.error('[syncRoutes] Task sessions sync error (entries already committed):', sessionErr)
+        responseBody.accepted_session_ids = []
+        responseBody.rejected_session_ids = []
+      }
+    }
+
     res.json(responseBody)
   } catch (err) {
     console.error('[syncRoutes] Batch sync error:', err)

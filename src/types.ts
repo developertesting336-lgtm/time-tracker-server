@@ -26,6 +26,7 @@ export const TimeEntryWireSchema = z
   .object({
     id: z.string().uuid(),
     project_id: z.string().nullable().optional(),
+    task_id: z.string().uuid().nullable().optional(),
     started_at: z.string().datetime({ message: 'started_at must be an ISO 8601 string' }),
     ended_at: z
       .string()
@@ -66,11 +67,26 @@ export const InputBucketWireSchema = z.object({
 
 export type InputBucketWire = z.infer<typeof InputBucketWireSchema>
 
+export const TaskSessionWireSchema = z.object({
+  id: z.string().uuid(),
+  task_id: z.string().uuid(),
+  time_entry_id: z.string().uuid().nullable().optional().default(null),
+  started_at: z.string().datetime({ message: 'started_at must be an ISO 8601 string' }),
+  ended_at: z.string().datetime({ message: 'ended_at must be an ISO 8601 string' }),
+  active_seconds: z.number().int().nonnegative()
+})
+
+export type TaskSessionWire = z.infer<typeof TaskSessionWireSchema>
+
 export const SyncPushSchema = z.object({
   entries: z.array(TimeEntryWireSchema).max(200, 'Batch size exceeds maximum limit of 200'),
   input_buckets: z
     .array(InputBucketWireSchema)
     .max(500, 'input_buckets batch size exceeds maximum limit of 500')
+    .optional(),
+  task_sessions: z
+    .array(TaskSessionWireSchema)
+    .max(500, 'task_sessions batch size exceeds maximum limit of 500')
     .optional()
 })
 
@@ -79,6 +95,9 @@ export type SyncPushInput = z.infer<typeof SyncPushSchema>
 export type UserRole = 'super_admin' | 'admin' | 'manager' | 'user'
 export type UserStatus = 'active' | 'blocked'
 export type AdminScopeMode = 'all' | 'assigned'
+export type TaskStatus = 'pending' | 'in_progress' | 'completed'
+
+export const TaskStatusSchema = z.enum(['pending', 'in_progress', 'completed'])
 
 // Existing /api/users create/update schema intentionally excludes 'super_admin'
 // TODO(remove-after-release): remove 'employee' -> 'user' compatibility alias

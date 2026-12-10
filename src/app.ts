@@ -10,7 +10,9 @@ import { reportsRouter } from './routes/reportsRoutes.js'
 import { syncRouter } from './routes/syncRoutes.js'
 import { entriesRouter } from './routes/entriesRoutes.js'
 import { projectsRouter } from './routes/projectsRoutes.js'
+import { projectsAdminRouter } from './routes/projectsAdminRoutes.js'
 import { usersRouter } from './routes/usersRoutes.js'
+import { tasksRouter } from './routes/tasksRoutes.js'
 import { screenshotsRouter } from './routes/screenshotsRoutes.js'
 import { adminsRouter } from './routes/adminsRoutes.js'
 import { superAdminRouter } from './routes/superAdminRoutes.js'
@@ -58,8 +60,10 @@ export function createApp(): Express {
   app.use('/api/reports', reportsRouter)
   app.use('/api/sync', syncRouter)
   app.use('/api', entriesRouter)
+  app.use('/api', projectsAdminRouter)
   app.use('/api', projectsRouter)
   app.use('/api', screenshotsRouter)
+  app.use('/api', tasksRouter)
   app.use('/api', usersRouter)
   if (isSuperAdminEnabled()) {
     app.use('/api/admins', adminsRouter)

@@ -105,17 +105,35 @@ Polls the status of a specific capture request (`pending` | `completed` | `expir
 - **Auth:** Requester (`requested_by === req.user.id`), `admin`, or scoped `manager`.
 - **Response `200`:** `{ "request": { ... } }`
 
+### `POST /api/screenshots/requests/:id/fail`
+Reports a desktop capture or upload failure for a `pending` request owned by the signed-in user.
+- **Auth:** Target user (`user_id === req.user.id`; `404` otherwise). Idempotent on non-pending requests.
+- **Body:**
+  ```json
+  {
+    "reason": "locked_or_asleep | capture_failed | capture_timeout | upload_timeout | capture_empty | upload_rejected | entry_not_synced",
+    "detail": { "status": 409, "code": "entry_not_open" }
+  }
+  ```
+  (`detail` is optional; `code` is truncated to max 60 chars).
+- **Response `200`:** `{ "request": { ... } }`
+
+### `POST /api/screenshots/requests/:id/expire`
+Marks a `pending` capture request as `expired`.
+- **Auth:** Requester, `admin`, or scoped `manager`.
+- **Response `200`:** `{ "request": { ... } }`
+
 ---
 
 ## Upload (with 10-Per-User Cap)
 
 ### `POST /api/screenshots/:id`
-Uploads a raw `image/jpeg` screenshot for an open (`running` or `paused`) time entry owned by the signed-in user. Wrapped in a PostgreSQL transaction with `pg_advisory_xact_lock` keyed on `user_id` to enforce `SCREENSHOT_MAX_PER_USER` concurrently.
+Uploads a raw `image/jpeg` screenshot for an open (`running` or `paused`) time entry, or a finalized time entry (excluding `deleted`, `cancelled`, `canceled`) when `ended_at >= started_at` and `captured_at` falls within `[started_at - 10m, ended_at + 10m]`, owned by the signed-in user. Wrapped in a PostgreSQL transaction with `pg_advisory_xact_lock` keyed on `user_id` to enforce `SCREENSHOT_MAX_PER_USER` concurrently.
 - **Auth:** Signed-in user (owner of `entry_id`).
 - **Headers / Query Params:**
   - `Content-Type: image/jpeg` (raw JPEG body, max `SCREENSHOT_MAX_BYTES`)
   - `entry_id` or `x-entry-id` (required UUID)
-  - `captured_at` or `x-captured-at` (required ISO-8601 timestamp within entry window)
+  - `captured_at` or `x-captured-at` (required ISO-8601 timestamp; clamped within `±10 min` of the valid entry window / `serverNow`, rejected with `400 invalid_captured_at` if invalid ISO or more than `10 min` outside)
   - `width` / `x-width` (optional positive int)
   - `height` / `x-height` (optional positive int)
   - `request_id` or `x-request-id` (optional UUID of a `screenshot_requests` row owned by `req.user.id`)
