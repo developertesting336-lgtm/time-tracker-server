@@ -6,7 +6,7 @@ Welcome! This guide explains how the **Time Tracker Desktop App** (`time-tracker
 
 ## 1. Big Picture: How the System Fits Together
 
-The application is an **offline-first, multi-tier desktop time tracker** with team reporting, optional input-activity counts, and admin-controlled on-demand screenshot monitoring.
+The application is an **offline-first, multi-tier desktop time tracker** with team reporting, optional input-activity counts, and admin-controlled on-demand + automatic screenshot monitoring.
 
 "Offline-first" means the desktop app **always works even without internet**: it saves your time entries, app activity, and keyboard/mouse counts locally in a SQLite database on your computer first, and syncs completed sessions to the backend server in the background whenever you are online.
 
@@ -37,14 +37,14 @@ The application is an **offline-first, multi-tier desktop time tracker** with te
 |                             3. ELECTRON MAIN PROCESS                              |
 |   (`time-tracker/src/main/`) — Node.js + OS APIs                                  |
 |   - Single Source of Truth for Timer & Activity state machines                    |
-|   - Local SQLite DB (`better-sqlite3`, WAL mode, `PRAGMA user_version` v8)        |
+|   - Local SQLite DB (`better-sqlite3`, WAL mode, `PRAGMA user_version` v9)        |
 |   - Active Window Poller (`active-win`, generation counter, junk window filter)   |
 |   - Power & Idle Monitor (`electron.powerMonitor`, 30s idle threshold)            |
 |   - Input Tracker (`uiohook-napi` counts only — never logs keystrokes/text)       |
-|   - Screenshot Monitor (`desktopCapturer` JPEG capture on admin request)          |
+|   - Screenshot Monitor (`desktopCapturer` JPEG on-demand & auto + offline queue)|
 |   - OS Token Security (`safeStorage` DPAPI / Keychain / Secret Service)           |
 |   - Desktop Daemon (System Tray, close-to-tray, single-instance lock, auto-start) |
-|   - Background Sync Worker (Exponential backoff with jitter)                      |
+|   - Background Sync Worker (Exponential backoff with jitter + `onSyncSuccess`)    |
 +------------------------------------------^----------------------------------------+
                                            |
                          HTTPS / JSON (Bearer JWT Auth)
@@ -93,15 +93,15 @@ Pure TypeScript functions with zero Node/Electron dependencies so both Main and 
 | `time-tracker/src/main/safeSend.ts` | Safe `broadcastToWindows` helper so destroyed windows never crash IPC broadcasts. |
 | `time-tracker/src/main/logger.ts` | Structured logging (`logInfo`, `logWarn`, `logError`, `logErrorThrottled`). |
 | `time-tracker/src/main/constants.ts` | Fixed system constants (`IDLE_THRESHOLD_SECONDS = 30`). |
-| `time-tracker/src/main/db.ts` | SQLite setup (`better-sqlite3`, WAL mode), versioned migrations (`PRAGMA user_version = 8`), and queries. |
+| `time-tracker/src/main/db.ts` | SQLite setup (`better-sqlite3`, WAL mode), versioned migrations (`PRAGMA user_version = 9`), and queries (including `offline_screenshots`). |
 | `time-tracker/src/main/timerService.ts` | Single source of truth for timer state (`running`, `paused`, `stopped`), 5-second heartbeats, and pause back-dating. |
 | `time-tracker/src/main/activityPoller.ts` | 2.5-second active window poller (`active-win`), generation counters, and 500ms debounced timeline notifications. |
 | `time-tracker/src/main/services/presence.ts` | `powerMonitor` idle polling (1s interval), screen lock/unlock, and system suspend/resume handlers. |
 | `time-tracker/src/main/services/inputTracker.ts` | Opt-in keyboard/mouse **counts** tracker using `uiohook-napi` (never stores characters or coordinates). |
-| `time-tracker/src/main/services/screenshotService.ts` | Polls pending capture commands, captures active display JPEG (`desktopCapturer`), uploads, lists, deletes, and downloads screenshots. |
+| `time-tracker/src/main/services/screenshotService.ts` | Polls pending capture commands, runs automatic 5–10 min captures (6/hr cap), encrypts/queues offline automatic screenshots, and uploads/lists/deletes/downloads JPEGs. |
 | `time-tracker/src/main/auth.ts` | Email/password login, persistent `safeStorage` session restore on launch (non-blocking), JWT refresh rotation, and build-time server URL (`MAIN_VITE_SERVER_URL`). |
 | `time-tracker/src/main/tokenStorage.ts` | Encrypts/decrypts refresh tokens (`safeStorage` file in `userData` with one-time SQLite migration; session-only fallback if encryption is unavailable). |
-| `time-tracker/src/main/syncWorker.ts` | Pushes closed `time_entries`, `activity_segments`, and `input_buckets` to `POST /api/sync/push` with exponential backoff + jitter. |
+| `time-tracker/src/main/syncWorker.ts` | Pushes closed `time_entries`, `activity_segments`, and `input_buckets` to `POST /api/sync/push` with exponential backoff + jitter, `runFreshSync`, and `onSyncSuccess` hooks. |
 | `time-tracker/src/main/projectsService.ts` | Fetches and caches user projects from the server (`GET /api/projects`). |
 | `time-tracker/src/main/reportsService.ts` | Main-process client for Admin/Manager report endpoints (`/api/reports/*`). |
 | `time-tracker/src/main/usersService.ts` | Main-process client for Admin user management (`/api/users/*`, `/api/admins/users`, and default-password status/update). |
@@ -165,14 +165,15 @@ Pure TypeScript functions with zero Node/Electron dependencies so both Main and 
 ### Local SQLite (`time-tracker/src/main/db.ts`)
 - Stored on the user's machine in Electron's `userData` directory.
 - Runs in **WAL (Write-Ahead Logging) mode** (`PRAGMA journal_mode = WAL`) so UI reads and background writes (5s timer heartbeats, 2.5s window segments) never block each other.
-- Uses `PRAGMA user_version` (currently **v8**) for automatic migrations.
+- Uses `PRAGMA user_version` (currently **v9**) for automatic migrations.
 - Core tables:
   - `projects`: Cached projects from the server.
-  - `settings`: Key-value local settings (e.g., server URL, encrypted tokens).
+  - `settings`: Key-value local settings (e.g., server URL, encrypted tokens, rolling auto-capture timestamps).
   - `time_entries`: Tracked work sessions (`started_at`, `ended_at`, `accumulated_ms`, `status`, `pause_reason`, `last_heartbeat_at`, `sync_status`).
   - `activity_segments`: Focused app/window intervals linked to `time_entry_id`.
   - `activity_logs`: Legacy/compatibility activity log table.
   - `input_buckets`: 1-minute aggregated keyboard/mouse counts (`keys`, `clicks`, `mouse_active_seconds`).
+  - `offline_screenshots`: Metadata for AES-256-GCM encrypted automatic screenshots queued while offline (`id`, `user_id`, `entry_id`, `captured_at`, `file_path`, `attempts`, `next_attempt_at`).
 
 ### Server PostgreSQL (`server/src/migrations/index.ts`)
 - Uses `schema_migrations` (`v1`–`v11`) with a PostgreSQL advisory lock so concurrent server instances never race on startup.
@@ -248,7 +249,7 @@ sequenceDiagram
     alt Another instance is already running
         Main->>OS: app.quit()
     else Primary instance
-        Main->>DB: getDb() -> Open SQLite in WAL mode & run migrations (v8)
+        Main->>DB: getDb() -> Open SQLite in WAL mode & run migrations (v9)
         Main->>TimerSvc: initTimerService()
         TimerSvc->>DB: Check for unclosed entry (ended_at IS NULL)
         alt Orphaned entry found past recovery threshold
@@ -322,9 +323,12 @@ sequenceDiagram
     end
 ```
 
-### Flow 4: On-Demand Screenshot Monitoring
+### Flow 4: Screenshot Monitoring (On-Demand, Automatic & Offline Queue)
 
-Admins/Managers can request an on-demand screenshot from the **Screen Surveillance** modal (`ScreenshotModal.tsx`). The target user's desktop app polls `/api/screenshots/requests/pending` while their timer is running/paused, captures the active display via `desktopCapturer`, and uploads a compressed JPEG (`<= 500 KB`). Viewing uses short-lived signed URLs (120s TTL), and downloading saves the file via the main process (`dialog.showSaveDialog` + `net.fetch`) so renderer CSP stays strict.
+- **On-Demand Capture:** Admins/Managers can request a screenshot from the **Screen Surveillance** modal (`ScreenshotModal.tsx`). The target user's desktop app polls `/api/screenshots/requests/pending` every 3s while their timer is `running` or `paused`, warms up `desktopCapturer` on login and first timer start, retries empty captures up to 2 times inside a 50s per-command deadline, runs `runFreshSync()` on `404 Time entry not found`, and reports granular failure reasons (`capture_empty`, `upload_rejected`, `entry_not_synced`, `capture_timeout`, `upload_timeout`, `locked_or_asleep`, `capture_failed`) with optional `{ status, code }` detail to `/fail`.
+- **Automatic Capture:** While the timer is `running` (and enabled + consented), `screenshotService.ts` schedules random **5–10 minute** captures (`AUTO_CAPTURE_PROD_MIN_MS` / `AUTO_CAPTURE_PROD_MAX_MS`), capped at **6 per rolling hour** counted at capture time. On `409 LIMIT_REACHED`, it deletes the oldest server screenshot and retries once.
+- **Offline Automatic Queue:** If an automatic upload fails due to network loss, timeout, or `5xx` (and is not a `4xx` rejection), the JPEG is encrypted with **AES-256-GCM** (random key stored via `safeStorage`), saved under `userData`, and tracked in SQLite `offline_screenshots` (capped at `min(20, max_per_user)` or `10`, 24h max age, 10 MB total). When `syncWorker` completes a sync (`onSyncSuccess`) or on app start/login, a single-flight drain uploads queued items oldest-first for the active user using the original `captured_at` (server `POST /api/screenshots/:id` clamps `±10 min` clock skew and accepts finalized entries within `[started_at - 10m, ended_at + 10m]`). Queued items are purged on logout, account block, or user switch, and orphan files/rows are cleaned up on startup.
+- **Viewing & Download:** Viewing uses short-lived signed URLs (120s TTL), and downloading saves files via the main process (`dialog.showSaveDialog` + `net.fetch`) so renderer CSP stays strict. See `docs/AUTOSCREENSHOT.MD` for full details.
 
 ---
 
