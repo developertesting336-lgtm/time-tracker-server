@@ -440,6 +440,73 @@ export const MIGRATIONS: Migration[] = [
         OR (uses_default_password = true AND role = 'user')
       );
     `
+  },
+  {
+    version: 13,
+    name: 'task_based_time_tracking',
+    sql: `
+      CREATE TABLE IF NOT EXISTS tasks (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        project_id VARCHAR(64) NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        assignee_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        created_by UUID REFERENCES users(id) ON DELETE SET NULL,
+        title TEXT NOT NULL,
+        description TEXT NOT NULL DEFAULT '',
+        estimated_seconds INTEGER NOT NULL DEFAULT 0 CHECK (estimated_seconds >= 0),
+        status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'in_progress', 'completed')),
+        completed_at TIMESTAMPTZ NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_tasks_assignee_status ON tasks(assignee_id, status);
+      CREATE INDEX IF NOT EXISTS idx_tasks_project_id ON tasks(project_id);
+      CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status);
+
+      ALTER TABLE tasks ENABLE ROW LEVEL SECURITY;
+
+      DO $$ BEGIN
+        IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon') THEN
+          REVOKE ALL ON tasks FROM anon;
+        END IF;
+        IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticated') THEN
+          REVOKE ALL ON tasks FROM authenticated;
+        END IF;
+      END $$;
+
+      ALTER TABLE time_entries ADD COLUMN IF NOT EXISTS task_id UUID NULL REFERENCES tasks(id) ON DELETE SET NULL;
+      CREATE INDEX IF NOT EXISTS idx_time_entries_task_id ON time_entries(task_id);
+    `
+  },
+  {
+    version: 14,
+    name: 'task_sessions',
+    sql: `
+      CREATE TABLE IF NOT EXISTS task_sessions (
+        id UUID PRIMARY KEY,
+        task_id UUID NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+        user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        time_entry_id UUID NULL,
+        started_at TIMESTAMPTZ NOT NULL,
+        ended_at TIMESTAMPTZ NOT NULL,
+        active_seconds INTEGER NOT NULL CHECK (active_seconds >= 0),
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_task_sessions_task_id ON task_sessions(task_id);
+      CREATE INDEX IF NOT EXISTS idx_task_sessions_user_started ON task_sessions(user_id, started_at);
+
+      ALTER TABLE task_sessions ENABLE ROW LEVEL SECURITY;
+
+      DO $$ BEGIN
+        IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon') THEN
+          REVOKE ALL ON task_sessions FROM anon;
+        END IF;
+        IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticated') THEN
+          REVOKE ALL ON task_sessions FROM authenticated;
+        END IF;
+      END $$;
+    `
   }
 ]
 
