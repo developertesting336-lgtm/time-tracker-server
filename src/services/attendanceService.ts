@@ -55,6 +55,7 @@ export interface DailyAttendanceItem {
   status: AttendanceStatus
   is_late: boolean
   is_early_departure: boolean
+  late_minutes: number
   early_arrival_minutes: number
   early_leave_minutes: number
   has_open_entry: boolean
@@ -300,6 +301,7 @@ async function fetchClassifiedDailyRows(input: {
       status: calc.status,
       is_late: calc.isLate,
       is_early_departure: calc.isEarlyDeparture,
+      late_minutes: calc.lateMinutes,
       early_arrival_minutes: calc.earlyArrivalMinutes,
       early_leave_minutes: calc.earlyLeaveMinutes,
       has_open_entry: hasOpen

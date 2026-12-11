@@ -71,6 +71,7 @@ export interface DailyAttendanceResult {
   status: AttendanceStatus
   isLate: boolean
   isEarlyDeparture: boolean
+  lateMinutes: number
   earlyArrivalMinutes: number
   earlyLeaveMinutes: number
 }
@@ -131,6 +132,7 @@ export function computeDailyAttendanceFromAggregates(
       status: 'future',
       isLate: false,
       isEarlyDeparture: false,
+      lateMinutes: 0,
       earlyArrivalMinutes: 0,
       earlyLeaveMinutes: 0
     }
@@ -165,6 +167,7 @@ export function computeDailyAttendanceFromAggregates(
       status: 'off_day',
       isLate: false,
       isEarlyDeparture: false,
+      lateMinutes: 0,
       earlyArrivalMinutes: 0,
       earlyLeaveMinutes: 0
     }
@@ -187,6 +190,7 @@ export function computeDailyAttendanceFromAggregates(
       status,
       isLate: false,
       isEarlyDeparture: false,
+      lateMinutes: 0,
       earlyArrivalMinutes: 0,
       earlyLeaveMinutes: 0
     }
@@ -200,6 +204,10 @@ export function computeDailyAttendanceFromAggregates(
         : toLocalDateAndSeconds(firstCheckInInstant, input.schedule.timezone).seconds
   }
   const isLate = resolvedFirstCheckInSec !== null && resolvedFirstCheckInSec > graceDeadlineSec
+  const lateMinutes =
+    isLate && resolvedFirstCheckInSec !== null
+      ? Math.floor((resolvedFirstCheckInSec - startSec) / 60)
+      : 0
   const earlyArrivalMinutes =
     resolvedFirstCheckInSec !== null && resolvedFirstCheckInSec < startSec
       ? Math.floor((startSec - resolvedFirstCheckInSec) / 60)
@@ -214,6 +222,7 @@ export function computeDailyAttendanceFromAggregates(
       status: input.isToday ? 'in_progress' : 'incomplete',
       isLate,
       isEarlyDeparture: false,
+      lateMinutes,
       earlyArrivalMinutes,
       earlyLeaveMinutes: 0
     }
@@ -255,6 +264,7 @@ export function computeDailyAttendanceFromAggregates(
     status,
     isLate,
     isEarlyDeparture,
+    lateMinutes,
     earlyArrivalMinutes,
     earlyLeaveMinutes
   }
