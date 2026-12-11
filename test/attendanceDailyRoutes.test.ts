@@ -61,10 +61,16 @@ vi.mock('../src/db.js', () => ({
   touchDevice: vi.fn(async () => {})
 }))
 
-vi.mock('../src/services/attendanceScheduleService.js', () => ({
-  getSchedule: () => mockGetSchedule(),
-  updateSchedule: vi.fn()
-}))
+vi.mock('../src/services/attendanceScheduleService.js', async () => {
+  const actual = await vi.importActual<typeof import('../src/services/attendanceScheduleService.js')>(
+    '../src/services/attendanceScheduleService.js'
+  )
+  return {
+    ...actual,
+    getSchedule: () => mockGetSchedule(),
+    updateSchedule: vi.fn()
+  }
+})
 
 import { createApp } from '../src/app.js'
 import { signAccessToken } from '../src/services/authService.js'

@@ -9,7 +9,12 @@ import {
   toLocalDateAndSeconds,
   type AttendanceStatus
 } from './attendanceCalc.js'
-import { getSchedule, type AttendanceSchedule } from './attendanceScheduleService.js'
+import {
+  getSchedule,
+  normalizeScheduleTimezone,
+  normalizeWorkingDays,
+  type AttendanceSchedule
+} from './attendanceScheduleService.js'
 import { parseUtcDateRange } from './reportsService.js'
 import { appendAssignedUserScopeCondition, escapeLikePattern } from './scopeService.js'
 
@@ -144,7 +149,12 @@ async function fetchClassifiedDailyRows(input: {
     throw new AttendanceServiceError(503, 'Attendance requires PostgreSQL')
   }
 
-  const schedule = await getSchedule()
+  const rawSchedule = await getSchedule()
+  const schedule: AttendanceSchedule = {
+    ...rawSchedule,
+    working_days: normalizeWorkingDays(rawSchedule.working_days),
+    timezone: normalizeScheduleTimezone(rawSchedule.timezone)
+  }
   const nowLocal = toLocalDateAndSeconds(new Date(), schedule.timezone)
   const targetDate = input.date ? input.date.trim() : nowLocal.date
 
@@ -371,7 +381,12 @@ export async function getMonthlyAttendance(input: {
     throw new AttendanceServiceError(503, 'Attendance requires PostgreSQL')
   }
 
-  const schedule = await getSchedule()
+  const rawSchedule = await getSchedule()
+  const schedule: AttendanceSchedule = {
+    ...rawSchedule,
+    working_days: normalizeWorkingDays(rawSchedule.working_days),
+    timezone: normalizeScheduleTimezone(rawSchedule.timezone)
+  }
   const nowLocal = toLocalDateAndSeconds(new Date(), schedule.timezone)
   const currentMonth = nowLocal.date.slice(0, 7)
   const targetMonth = input.month ? input.month.trim() : currentMonth
