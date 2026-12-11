@@ -2,6 +2,7 @@
 // Zod schemas and TypeScript models for the Time Tracker sync server.
 
 import { z } from 'zod'
+import { isValidTimeZone } from './utils/timezone.js'
 
 export const RegisterDeviceSchema = z.object({
   device_name: z.string().min(1, 'device_name is required'),
@@ -226,6 +227,45 @@ export const AddProjectMemberSchema = z.object({
   user_id: z.string().uuid('Invalid user_id'),
   role_in_project: z.enum(['member', 'manager']).optional().default('member')
 })
+
+const HH_MM_REGEX = /^([01]\d|2[0-3]):[0-5]\d$/
+
+export const UpdateAttendanceScheduleSchema = z
+  .object({
+    start_time: z.string().regex(HH_MM_REGEX, 'start_time must be HH:MM (00:00–23:59)'),
+    end_time: z.string().regex(HH_MM_REGEX, 'end_time must be HH:MM (00:00–23:59)'),
+    grace_minutes: z.number().int().min(0, 'grace_minutes must be 0–120').max(120, 'grace_minutes must be 0–120'),
+    working_days: z
+      .array(z.number().int().min(1).max(7))
+      .min(1, 'At least one working day is required')
+      .max(7, 'working_days can have at most 7 days')
+      .refine((days) => new Set(days).size === days.length, {
+        message: 'working_days must not contain duplicates'
+      }),
+    timezone: z
+      .string()
+      .trim()
+      .min(1, 'timezone is required')
+      .refine((tz) => isValidTimeZone(tz), {
+        message: 'Invalid IANA timezone'
+      }),
+    standard_daily_minutes: z
+      .number()
+      .int()
+      .min(30, 'standard_daily_minutes must be 30–1440')
+      .max(1440, 'standard_daily_minutes must be 30–1440'),
+    min_entry_seconds: z
+      .number()
+      .int()
+      .min(0, 'min_entry_seconds must be 0–3600')
+      .max(3600, 'min_entry_seconds must be 0–3600')
+  })
+  .refine((d) => d.start_time < d.end_time, {
+    message: 'start_time must be before end_time',
+    path: ['end_time']
+  })
+
+export type UpdateAttendanceScheduleInput = z.infer<typeof UpdateAttendanceScheduleSchema>
 
 export interface UserRecord {
   id: string

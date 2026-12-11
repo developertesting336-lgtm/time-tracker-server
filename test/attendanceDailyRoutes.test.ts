@@ -1,0 +1,326 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import request from 'supertest'
+
+process.env.JWT_SECRET = 'test-secret-key-with-at-least-32-characters-long'
+process.env.ENABLE_SUPER_ADMIN = 'true'
+
+const IDS = {
+  user: '11111111-1111-4111-8111-111111111111',
+  manager: '22222222-2222-4222-8222-222222222222',
+  adminAll: '33333333-3333-4333-8333-333333333333',
+  adminAssigned: '44444444-4444-4444-8444-444444444444',
+  superAdmin: '55555555-5555-4555-8555-555555555555'
+} as const
+
+const usersMap = new Map<
+  string,
+  { id: string; role: 'user' | 'manager' | 'admin' | 'super_admin'; scope_mode: 'all' | 'assigned' }
+>([
+  [IDS.user, { id: IDS.user, role: 'user', scope_mode: 'all' }],
+  [IDS.manager, { id: IDS.manager, role: 'manager', scope_mode: 'all' }],
+  [IDS.adminAll, { id: IDS.adminAll, role: 'admin', scope_mode: 'all' }],
+  [IDS.adminAssigned, { id: IDS.adminAssigned, role: 'admin', scope_mode: 'assigned' }],
+  [IDS.superAdmin, { id: IDS.superAdmin, role: 'super_admin', scope_mode: 'all' }]
+])
+
+const mockIsUsingMemoryFallback = vi.fn(() => false)
+const mockQuery = vi.fn()
+const mockGetSchedule = vi.fn(async () => ({
+  start_time: '09:00',
+  end_time: '18:00',
+  grace_minutes: 15,
+  working_days: [1, 2, 3, 4, 5],
+  timezone: 'Asia/Kolkata',
+  standard_daily_minutes: 480,
+  min_entry_seconds: 60,
+  updated_at: null
+}))
+
+vi.mock('../src/db.js', () => ({
+  isUsingMemoryFallback: () => mockIsUsingMemoryFallback(),
+  getPool: () => ({
+    query: (...args: unknown[]) => mockQuery(...args)
+  }),
+  getUserById: vi.fn(async (id: string) => {
+    const u = usersMap.get(id)
+    if (!u) return null
+    return {
+      ...u,
+      email: `${id}@example.com`,
+      name: id,
+      is_active: true,
+      must_change_password: false,
+      status: 'active'
+    }
+  }),
+  getDeviceById: vi.fn(async (id: string) => ({
+    id,
+    user_id: id.replace('dev-', ''),
+    revoked_at: null
+  })),
+  touchDevice: vi.fn(async () => {})
+}))
+
+vi.mock('../src/services/attendanceScheduleService.js', () => ({
+  getSchedule: () => mockGetSchedule(),
+  updateSchedule: vi.fn()
+}))
+
+import { createApp } from '../src/app.js'
+import { signAccessToken } from '../src/services/authService.js'
+
+function tok(id: string, role: 'user' | 'manager' | 'admin' | 'super_admin'): string {
+  return signAccessToken({ sub: id, did: `dev-${id}`, role }).token
+}
+
+describe('GET /api/attendance/daily', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+    vi.useFakeTimers()
+    // 2026-12-10T10:00:00Z = 2026-12-10 15:30 IST (Thursday)
+    vi.setSystemTime(new Date('2026-12-10T10:00:00.000Z'))
+    mockIsUsingMemoryFallback.mockReturnValue(false)
+    mockQuery.mockResolvedValue({ rows: [] })
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  it('enforces role matrix (user and manager 403; admin and super_admin 200)', async () => {
+    const app = createApp()
+
+    expect(
+      (await request(app).get('/api/attendance/daily').set('Authorization', `Bearer ${tok(IDS.user, 'user')}`)).status
+    ).toBe(403)
+    expect(
+      (await request(app).get('/api/attendance/daily').set('Authorization', `Bearer ${tok(IDS.manager, 'manager')}`)).status
+    ).toBe(403)
+    expect(
+      (await request(app).get('/api/attendance/daily').set('Authorization', `Bearer ${tok(IDS.adminAll, 'admin')}`)).status
+    ).toBe(200)
+    expect(
+      (await request(app).get('/api/attendance/daily').set('Authorization', `Bearer ${tok(IDS.superAdmin, 'super_admin')}`)).status
+    ).toBe(200)
+  })
+
+  it('defaults to today in schedule timezone, rejects future and malformed dates with 400, and returns empty items when no rows', async () => {
+    const app = createApp()
+
+    // At 2026-12-10T20:00:00Z it is 2026-12-11 01:30 IST in Asia/Kolkata
+    vi.setSystemTime(new Date('2026-12-10T20:00:00.000Z'))
+    const adminTok = tok(IDS.adminAll, 'admin')
+    const defRes = await request(app)
+      .get('/api/attendance/daily')
+      .set('Authorization', `Bearer ${adminTok}`)
+    expect(defRes.status).toBe(200)
+    expect(defRes.body.date).toBe('2026-12-11')
+    expect(defRes.body.items).toEqual([])
+    expect(defRes.body.total).toBe(0)
+
+    const futureRes = await request(app)
+      .get('/api/attendance/daily?date=2026-12-12')
+      .set('Authorization', `Bearer ${adminTok}`)
+    expect(futureRes.status).toBe(400)
+
+    const badRes = await request(app)
+      .get('/api/attendance/daily?date=2026-02-30')
+      .set('Authorization', `Bearer ${adminTok}`)
+    expect(badRes.status).toBe(400)
+  })
+
+  it('includes UTC bounds, min-entry filter, created_at filter, and assigned-admin scope only for assigned admins', async () => {
+    const app = createApp()
+
+    await request(app)
+      .get('/api/attendance/daily?date=2026-12-09')
+      .set('Authorization', `Bearer ${tok(IDS.adminAll, 'admin')}`)
+
+    const [allSql, allParams] = mockQuery.mock.calls[0] as [string, unknown[]]
+    expect(allSql).toContain('t.started_at >= $1')
+    expect(allSql).toContain('t.started_at <= $2')
+    expect(allSql).toContain('t.duration_ms >= $3')
+    expect(allSql).toContain('(u.created_at AT TIME ZONE $4)::date <= $5::date')
+    expect(allSql).not.toContain('u.admin_id =')
+    expect(allParams[2]).toBe(60_000)
+
+    await request(app)
+      .get('/api/attendance/daily?date=2026-12-09')
+      .set('Authorization', `Bearer ${tok(IDS.adminAssigned, 'admin')}`)
+
+    const [assignedSql, assignedParams] = mockQuery.mock.calls[1] as [string, unknown[]]
+    expect(assignedSql).toContain('u.admin_id = $6')
+    expect(assignedParams[5]).toBe(IDS.adminAssigned)
+  })
+
+  it('computes summary counts over all scoped users before status filter and paging, and sorts check-ins nulls last', async () => {
+    const app = createApp()
+    const adminTok = tok(IDS.adminAll, 'admin')
+
+    // Past working day: 2026-12-09 (Wednesday)
+    mockQuery.mockResolvedValueOnce({
+      rows: [
+        {
+          user_id: 'u-absent',
+          user_name: 'Alice',
+          user_email: 'alice@example.com',
+          first_qualifying_started_at: null,
+          last_qualifying_ended_at: null,
+          all_stopped_duration_ms: '0',
+          has_open_entry: false,
+          earliest_open_started_at: null
+        },
+        {
+          user_id: 'u-late-1',
+          user_name: 'Zara',
+          user_email: 'zara@example.com',
+          // 09:30 IST = 04:00Z
+          first_qualifying_started_at: '2026-12-09T04:00:00.000Z',
+          last_qualifying_ended_at: '2026-12-09T13:00:00.000Z',
+          all_stopped_duration_ms: String(8 * 3600_000),
+          has_open_entry: false,
+          earliest_open_started_at: null
+        },
+        {
+          user_id: 'u-late-2',
+          user_name: 'Bob',
+          user_email: 'bob@example.com',
+          // 09:20 IST = 03:50Z (earlier check-in than Zara)
+          first_qualifying_started_at: '2026-12-09T03:50:00.000Z',
+          last_qualifying_ended_at: '2026-12-09T13:00:00.000Z',
+          all_stopped_duration_ms: String(8 * 3600_000),
+          has_open_entry: false,
+          earliest_open_started_at: null
+        }
+      ]
+    })
+
+    // Filter status=late with limit=1&offset=1
+    const res = await request(app)
+      .get('/api/attendance/daily?date=2026-12-09&status=late&limit=1&offset=1')
+      .set('Authorization', `Bearer ${adminTok}`)
+
+    expect(res.status).toBe(200)
+    // Summary covers all 3 scoped users (2 late, 1 absent), ignoring status filter & paging
+    expect(res.body.summary).toEqual({
+      present: 0,
+      late: 2,
+      early_departure: 0,
+      late_early: 0,
+      absent: 1,
+      not_checked_in: 0,
+      in_progress: 0,
+      incomplete: 0,
+      off_day: 0,
+      total: 3
+    })
+    // Filtered total is 2; offset=1 limit=1 returns Zara (Bob is 03:50Z, Zara is 04:00Z)
+    expect(res.body.total).toBe(2)
+    expect(res.body.items).toHaveLength(1)
+    expect(res.body.items[0].user_id).toBe('u-late-1')
+  })
+
+  it('buckets near-midnight IST timestamps into the IST local day and returns ISO-8601 Z timestamps', async () => {
+    // 2026-12-10T19:00:00.000Z is 2026-12-11 00:30:00 IST (Asia/Kolkata, +05:30)
+    // 2026-12-11T12:45:00.000Z is 2026-12-11 18:15:00 IST
+    vi.setSystemTime(new Date('2026-12-11T14:00:00.000Z'))
+    const app = createApp()
+    const adminTok = tok(IDS.adminAll, 'admin')
+    mockQuery.mockResolvedValueOnce({
+      rows: [
+        {
+          user_id: IDS.user,
+          user_name: 'IST Midnight User',
+          user_email: 'ist@example.com',
+          first_qualifying_started_at: '2026-12-10T19:00:00.000Z',
+          last_qualifying_ended_at: '2026-12-11T12:45:00.000Z',
+          all_stopped_duration_ms: String(9 * 3600_000),
+          has_open_entry: false,
+          earliest_open_started_at: null
+        }
+      ]
+    })
+
+    const res = await request(app)
+      .get('/api/attendance/daily?date=2026-12-11')
+      .set('Authorization', `Bearer ${adminTok}`)
+
+    expect(res.status).toBe(200)
+    expect(res.body.date).toBe('2026-12-11')
+    expect(res.body.items).toHaveLength(1)
+    expect(res.body.items[0].first_check_in).toBe('2026-12-10T19:00:00.000Z')
+    expect(res.body.items[0].last_check_out).toBe('2026-12-11T12:45:00.000Z')
+    expect(res.body.items[0].status).toBe('present')
+
+    // Verify the UTC range passed to PostgreSQL spans 2026-12-11 00:00 IST to 23:59:59.999 IST
+    const [, params] = mockQuery.mock.calls[0]
+    expect((params[0] as Date).toISOString()).toBe('2026-12-10T18:30:00.000Z')
+    expect((params[1] as Date).toISOString()).toBe('2026-12-11T18:29:59.999Z')
+  })
+
+  it('includes users of all four roles (super_admin, admin, manager, user/employee) without a role filter', async () => {
+    const app = createApp()
+    const adminTok = tok(IDS.adminAll, 'admin')
+
+    mockQuery.mockResolvedValueOnce({
+      rows: [
+        {
+          user_id: IDS.superAdmin,
+          user_name: 'Super Admin',
+          user_email: 'super@example.com',
+          first_qualifying_started_at: '2026-12-10T03:30:00.000Z',
+          last_qualifying_ended_at: '2026-12-10T12:30:00.000Z',
+          all_stopped_duration_ms: String(8 * 3600_000),
+          has_open_entry: false,
+          earliest_open_started_at: null
+        },
+        {
+          user_id: IDS.adminAll,
+          user_name: 'Admin User',
+          user_email: 'admin@example.com',
+          first_qualifying_started_at: '2026-12-10T03:35:00.000Z',
+          last_qualifying_ended_at: '2026-12-10T12:35:00.000Z',
+          all_stopped_duration_ms: String(8 * 3600_000),
+          has_open_entry: false,
+          earliest_open_started_at: null
+        },
+        {
+          user_id: IDS.manager,
+          user_name: 'Manager User',
+          user_email: 'manager@example.com',
+          first_qualifying_started_at: '2026-12-10T03:40:00.000Z',
+          last_qualifying_ended_at: '2026-12-10T12:40:00.000Z',
+          all_stopped_duration_ms: String(8 * 3600_000),
+          has_open_entry: false,
+          earliest_open_started_at: null
+        },
+        {
+          user_id: IDS.user,
+          user_name: 'Employee User',
+          user_email: 'employee@example.com',
+          first_qualifying_started_at: '2026-12-10T03:45:00.000Z',
+          last_qualifying_ended_at: '2026-12-10T12:45:00.000Z',
+          all_stopped_duration_ms: String(8 * 3600_000),
+          has_open_entry: false,
+          earliest_open_started_at: null
+        }
+      ]
+    })
+
+    const res = await request(app)
+      .get('/api/attendance/daily?date=2026-12-10')
+      .set('Authorization', `Bearer ${adminTok}`)
+
+    expect(res.status).toBe(200)
+    expect(res.body.total).toBe(4)
+    expect(res.body.items.map((i: { user_id: string }) => i.user_id)).toEqual([
+      IDS.superAdmin,
+      IDS.adminAll,
+      IDS.manager,
+      IDS.user
+    ])
+
+    const [sql] = mockQuery.mock.calls[0]
+    expect(sql).not.toMatch(/u\.role\s+IN/i)
+  })
+})
