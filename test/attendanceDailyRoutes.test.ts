@@ -219,6 +219,7 @@ describe('GET /api/attendance/daily', () => {
       incomplete: 0,
       off_day: 0,
       early_arrival: 0,
+      checked_in: 2,
       total: 3
     })
     // Filtered total is 2; offset=1 limit=1 returns Zara (Bob is 03:50Z, Zara is 04:00Z)
@@ -574,5 +575,119 @@ describe('GET /api/attendance/daily', () => {
       .set('Authorization', `Bearer ${adminTok}`)
     expect(runRes.status).toBe(200)
     expect(runRes.body.items[0]).toMatchObject({ status: 'in_progress', late_minutes: 60 })
+  })
+
+  it('counts checked_in across present, late and running-timer users, and excludes absent and off_day', async () => {
+    vi.setSystemTime(new Date('2026-12-10T14:00:00.000Z'))
+    const app = createApp()
+    const adminTok = tok(IDS.adminAll, 'admin')
+
+    // Thursday 2026-12-10: two 08:00 IST (present), one 10:00 IST (late), one no timer (absent)
+    mockQuery.mockResolvedValueOnce({
+      rows: [
+        {
+          user_id: IDS.user,
+          user_name: 'Present 1',
+          user_email: 'p1@example.com',
+          first_qualifying_started_at: '2026-12-10T02:30:00.000Z',
+          last_qualifying_ended_at: '2026-12-10T12:45:00.000Z',
+          all_stopped_duration_ms: String(9 * 3600_000),
+          has_open_entry: false,
+          earliest_open_started_at: null
+        },
+        {
+          user_id: IDS.manager,
+          user_name: 'Present 2',
+          user_email: 'p2@example.com',
+          first_qualifying_started_at: '2026-12-10T02:30:00.000Z',
+          last_qualifying_ended_at: '2026-12-10T12:45:00.000Z',
+          all_stopped_duration_ms: String(9 * 3600_000),
+          has_open_entry: false,
+          earliest_open_started_at: null
+        },
+        {
+          user_id: IDS.adminAll,
+          user_name: 'Late 10:00',
+          user_email: 'late@example.com',
+          first_qualifying_started_at: '2026-12-10T04:30:00.000Z',
+          last_qualifying_ended_at: '2026-12-10T12:45:00.000Z',
+          all_stopped_duration_ms: String(8 * 3600_000),
+          has_open_entry: false,
+          earliest_open_started_at: null
+        },
+        {
+          user_id: IDS.superAdmin,
+          user_name: 'No Timer',
+          user_email: 'none@example.com',
+          first_qualifying_started_at: null,
+          last_qualifying_ended_at: null,
+          all_stopped_duration_ms: '0',
+          has_open_entry: false,
+          earliest_open_started_at: null
+        }
+      ]
+    })
+
+    const res = await request(app)
+      .get('/api/attendance/daily?date=2026-12-10')
+      .set('Authorization', `Bearer ${adminTok}`)
+    expect(res.status).toBe(200)
+    expect(res.body.summary).toMatchObject({
+      checked_in: 3,
+      present: 2,
+      late: 1,
+      absent: 1,
+      total: 4
+    })
+
+    // Running timer at 10:00 IST -> status in_progress, counts in checked_in
+    mockQuery.mockResolvedValueOnce({
+      rows: [
+        {
+          user_id: IDS.user,
+          user_name: 'Running 10:00',
+          user_email: 'run10@example.com',
+          first_qualifying_started_at: null,
+          last_qualifying_ended_at: null,
+          all_stopped_duration_ms: '0',
+          has_open_entry: true,
+          earliest_open_started_at: '2026-12-10T04:30:00.000Z'
+        }
+      ]
+    })
+    const runRes = await request(app)
+      .get('/api/attendance/daily?date=2026-12-10')
+      .set('Authorization', `Bearer ${adminTok}`)
+    expect(runRes.status).toBe(200)
+    expect(runRes.body.summary).toMatchObject({
+      checked_in: 1,
+      in_progress: 1,
+      total: 1
+    })
+
+    // Saturday with check-in -> off_day, checked_in 0, total 1
+    mockQuery.mockResolvedValueOnce({
+      rows: [
+        {
+          user_id: IDS.user,
+          user_name: 'Sat Checkin',
+          user_email: 'sat@example.com',
+          first_qualifying_started_at: '2026-12-05T02:30:00.000Z',
+          last_qualifying_ended_at: '2026-12-05T10:30:00.000Z',
+          all_stopped_duration_ms: String(8 * 3600_000),
+          has_open_entry: false,
+          earliest_open_started_at: null
+        }
+      ]
+    })
+    const satRes = await request(app)
+      .get('/api/attendance/daily?date=2026-12-05')
+      .set('Authorization', `Bearer ${adminTok}`)
+    expect(satRes.status).toBe(200)
+    expect(satRes.body.summary).toMatchObject({
+      checked_in: 0,
+      off_day: 1,
+      total: 1
+    })
   })
 })
