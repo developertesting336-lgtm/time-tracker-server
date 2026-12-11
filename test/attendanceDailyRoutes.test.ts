@@ -61,10 +61,16 @@ vi.mock('../src/db.js', () => ({
   touchDevice: vi.fn(async () => {})
 }))
 
-vi.mock('../src/services/attendanceScheduleService.js', () => ({
-  getSchedule: () => mockGetSchedule(),
-  updateSchedule: vi.fn()
-}))
+vi.mock('../src/services/attendanceScheduleService.js', async () => {
+  const actual = await vi.importActual<typeof import('../src/services/attendanceScheduleService.js')>(
+    '../src/services/attendanceScheduleService.js'
+  )
+  return {
+    ...actual,
+    getSchedule: () => mockGetSchedule(),
+    updateSchedule: vi.fn()
+  }
+})
 
 import { createApp } from '../src/app.js'
 import { signAccessToken } from '../src/services/authService.js'
@@ -212,6 +218,7 @@ describe('GET /api/attendance/daily', () => {
       in_progress: 0,
       incomplete: 0,
       off_day: 0,
+      early_arrival: 0,
       total: 3
     })
     // Filtered total is 2; offset=1 limit=1 returns Zara (Bob is 03:50Z, Zara is 04:00Z)
@@ -322,5 +329,250 @@ describe('GET /api/attendance/daily', () => {
 
     const [sql] = mockQuery.mock.calls[0]
     expect(sql).not.toMatch(/u\.role\s+IN/i)
+  })
+
+  it('computes early_arrival_minutes and summary.early_arrival with string working_days and Asia/Calcutta', async () => {
+    // 2026-12-10 is Thursday (ISO weekday 4)
+    vi.setSystemTime(new Date('2026-12-10T14:00:00.000Z'))
+    mockGetSchedule.mockResolvedValueOnce({
+      start_time: '09:00',
+      end_time: '18:00',
+      grace_minutes: 15,
+      working_days: ['1', '2', '3', '4', '5'] as unknown as number[],
+      timezone: 'Asia/Calcutta',
+      standard_daily_minutes: 480,
+      min_entry_seconds: 60,
+      updated_at: null
+    })
+
+    const app = createApp()
+    const adminTok = tok(IDS.adminAll, 'admin')
+
+    // 08:00 IST = 02:30Z, 10:00 IST = 04:30Z, 18:15 IST = 12:45Z
+    mockQuery.mockResolvedValueOnce({
+      rows: [
+        {
+          user_id: IDS.user,
+          user_name: 'Early User 1',
+          user_email: 'early1@example.com',
+          first_qualifying_started_at: '2026-12-10T02:30:00.000Z',
+          last_qualifying_ended_at: '2026-12-10T12:45:00.000Z',
+          all_stopped_duration_ms: String(9 * 3600_000),
+          has_open_entry: false,
+          earliest_open_started_at: null
+        },
+        {
+          user_id: IDS.manager,
+          user_name: 'Early User 2',
+          user_email: 'early2@example.com',
+          first_qualifying_started_at: '2026-12-10T02:30:00.000Z',
+          last_qualifying_ended_at: '2026-12-10T12:45:00.000Z',
+          all_stopped_duration_ms: String(9 * 3600_000),
+          has_open_entry: false,
+          earliest_open_started_at: null
+        },
+        {
+          user_id: IDS.adminAll,
+          user_name: 'Late User',
+          user_email: 'late@example.com',
+          first_qualifying_started_at: '2026-12-10T04:30:00.000Z',
+          last_qualifying_ended_at: '2026-12-10T12:45:00.000Z',
+          all_stopped_duration_ms: String(8 * 3600_000),
+          has_open_entry: false,
+          earliest_open_started_at: null
+        }
+      ]
+    })
+
+    const res = await request(app)
+      .get('/api/attendance/daily?date=2026-12-10')
+      .set('Authorization', `Bearer ${adminTok}`)
+
+    expect(res.status).toBe(200)
+    expect(res.body.schedule.timezone).toBe('Asia/Kolkata')
+    expect(res.body.summary.early_arrival).toBe(2)
+    expect(res.body.summary.late).toBe(1)
+    expect(res.body.summary.present).toBe(2)
+
+    const early1 = res.body.items.find((i: { user_id: string }) => i.user_id === IDS.user)
+    const lateUser = res.body.items.find((i: { user_id: string }) => i.user_id === IDS.adminAll)
+    expect(early1.early_arrival_minutes).toBe(60)
+    expect(early1.status).toBe('present')
+    expect(early1.is_late).toBe(false)
+    expect(lateUser.early_arrival_minutes).toBe(0)
+    expect(lateUser.status).toBe('late')
+    expect(lateUser.is_late).toBe(true)
+  })
+
+  it('returns early_arrival_minutes 0 on Saturday off-day and 60 with in_progress when timer is running', async () => {
+    const app = createApp()
+    const adminTok = tok(IDS.adminAll, 'admin')
+
+    // 2026-12-05 is Saturday (off_day)
+    mockQuery.mockResolvedValueOnce({
+      rows: [
+        {
+          user_id: IDS.user,
+          user_name: 'Saturday User',
+          user_email: 'sat@example.com',
+          first_qualifying_started_at: '2026-12-05T02:30:00.000Z',
+          last_qualifying_ended_at: '2026-12-05T10:30:00.000Z',
+          all_stopped_duration_ms: String(8 * 3600_000),
+          has_open_entry: false,
+          earliest_open_started_at: null
+        }
+      ]
+    })
+
+    const satRes = await request(app)
+      .get('/api/attendance/daily?date=2026-12-05')
+      .set('Authorization', `Bearer ${adminTok}`)
+
+    expect(satRes.status).toBe(200)
+    expect(satRes.body.summary.early_arrival).toBe(0)
+    expect(satRes.body.items[0].status).toBe('off_day')
+    expect(satRes.body.items[0].early_arrival_minutes).toBe(0)
+
+    // 2026-12-10 (today) with running timer started at 08:00 IST (02:30Z)
+    mockQuery.mockResolvedValueOnce({
+      rows: [
+        {
+          user_id: IDS.user,
+          user_name: 'Running Early User',
+          user_email: 'run@example.com',
+          first_qualifying_started_at: null,
+          last_qualifying_ended_at: null,
+          all_stopped_duration_ms: '0',
+          has_open_entry: true,
+          earliest_open_started_at: '2026-12-10T02:30:00.000Z'
+        }
+      ]
+    })
+
+    const runRes = await request(app)
+      .get('/api/attendance/daily?date=2026-12-10')
+      .set('Authorization', `Bearer ${adminTok}`)
+
+    expect(runRes.status).toBe(200)
+    expect(runRes.body.summary.early_arrival).toBe(1)
+    expect(runRes.body.items[0].status).toBe('in_progress')
+    expect(runRes.body.items[0].early_arrival_minutes).toBe(60)
+  })
+
+  it('computes late_minutes for 10:00, 09:16, 09:15, 09:10, 08:00 IST, Saturday, and running timer at 10:00 IST', async () => {
+    vi.setSystemTime(new Date('2026-12-10T14:00:00.000Z'))
+    const app = createApp()
+    const adminTok = tok(IDS.adminAll, 'admin')
+
+    // Thursday 2026-12-10 (09:00–18:00 IST, grace 15):
+    // 10:00 IST = 04:30Z, 09:16 IST = 03:46Z, 09:15 IST = 03:45Z, 09:10 IST = 03:40Z, 08:00 IST = 02:30Z
+    mockQuery.mockResolvedValueOnce({
+      rows: [
+        {
+          user_id: IDS.superAdmin,
+          user_name: 'Late 10:00',
+          user_email: 'late1000@example.com',
+          first_qualifying_started_at: '2026-12-10T04:30:00.000Z',
+          last_qualifying_ended_at: '2026-12-10T12:45:00.000Z',
+          all_stopped_duration_ms: String(8 * 3600_000),
+          has_open_entry: false,
+          earliest_open_started_at: null
+        },
+        {
+          user_id: IDS.adminAll,
+          user_name: 'Late 09:16',
+          user_email: 'late0916@example.com',
+          first_qualifying_started_at: '2026-12-10T03:46:00.000Z',
+          last_qualifying_ended_at: '2026-12-10T12:45:00.000Z',
+          all_stopped_duration_ms: String(8 * 3600_000),
+          has_open_entry: false,
+          earliest_open_started_at: null
+        },
+        {
+          user_id: IDS.adminAssigned,
+          user_name: 'Grace Edge 09:15',
+          user_email: 'edge0915@example.com',
+          first_qualifying_started_at: '2026-12-10T03:45:00.000Z',
+          last_qualifying_ended_at: '2026-12-10T12:45:00.000Z',
+          all_stopped_duration_ms: String(8 * 3600_000),
+          has_open_entry: false,
+          earliest_open_started_at: null
+        },
+        {
+          user_id: IDS.manager,
+          user_name: 'Inside Grace 09:10',
+          user_email: 'grace0910@example.com',
+          first_qualifying_started_at: '2026-12-10T03:40:00.000Z',
+          last_qualifying_ended_at: '2026-12-10T12:45:00.000Z',
+          all_stopped_duration_ms: String(8 * 3600_000),
+          has_open_entry: false,
+          earliest_open_started_at: null
+        },
+        {
+          user_id: IDS.user,
+          user_name: 'Early 08:00',
+          user_email: 'early0800@example.com',
+          first_qualifying_started_at: '2026-12-10T02:30:00.000Z',
+          last_qualifying_ended_at: '2026-12-10T12:45:00.000Z',
+          all_stopped_duration_ms: String(9 * 3600_000),
+          has_open_entry: false,
+          earliest_open_started_at: null
+        }
+      ]
+    })
+
+    const res = await request(app)
+      .get('/api/attendance/daily?date=2026-12-10')
+      .set('Authorization', `Bearer ${adminTok}`)
+
+    expect(res.status).toBe(200)
+    const byId = new Map(res.body.items.map((i: { user_id: string }) => [i.user_id, i]))
+    expect(byId.get(IDS.superAdmin)).toMatchObject({ status: 'late', late_minutes: 60 })
+    expect(byId.get(IDS.adminAll)).toMatchObject({ status: 'late', late_minutes: 16 })
+    expect(byId.get(IDS.adminAssigned)).toMatchObject({ status: 'present', late_minutes: 0 })
+    expect(byId.get(IDS.manager)).toMatchObject({ status: 'present', late_minutes: 0 })
+    expect(byId.get(IDS.user)).toMatchObject({ status: 'present', late_minutes: 0 })
+
+    // Saturday 2026-12-05 check-in at 10:00 IST -> off_day, late_minutes 0
+    mockQuery.mockResolvedValueOnce({
+      rows: [
+        {
+          user_id: IDS.user,
+          user_name: 'Sat Late',
+          user_email: 'satlate@example.com',
+          first_qualifying_started_at: '2026-12-05T04:30:00.000Z',
+          last_qualifying_ended_at: '2026-12-05T12:45:00.000Z',
+          all_stopped_duration_ms: String(8 * 3600_000),
+          has_open_entry: false,
+          earliest_open_started_at: null
+        }
+      ]
+    })
+    const satRes = await request(app)
+      .get('/api/attendance/daily?date=2026-12-05')
+      .set('Authorization', `Bearer ${adminTok}`)
+    expect(satRes.status).toBe(200)
+    expect(satRes.body.items[0]).toMatchObject({ status: 'off_day', late_minutes: 0 })
+
+    // Running timer at 10:00 IST (today) -> status in_progress, late_minutes 60
+    mockQuery.mockResolvedValueOnce({
+      rows: [
+        {
+          user_id: IDS.user,
+          user_name: 'Running Late',
+          user_email: 'runlate@example.com',
+          first_qualifying_started_at: null,
+          last_qualifying_ended_at: null,
+          all_stopped_duration_ms: '0',
+          has_open_entry: true,
+          earliest_open_started_at: '2026-12-10T04:30:00.000Z'
+        }
+      ]
+    })
+    const runRes = await request(app)
+      .get('/api/attendance/daily?date=2026-12-10')
+      .set('Authorization', `Bearer ${adminTok}`)
+    expect(runRes.status).toBe(200)
+    expect(runRes.body.items[0]).toMatchObject({ status: 'in_progress', late_minutes: 60 })
   })
 })

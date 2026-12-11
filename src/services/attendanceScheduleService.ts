@@ -42,13 +42,39 @@ function normalizeTimeHhMm(value: string): string {
   return String(value).trim().slice(0, 5)
 }
 
+export function normalizeScheduleTimezone(tz: string): string {
+  const trimmed = String(tz).trim()
+  if (trimmed === 'Asia/Calcutta') return 'Asia/Kolkata'
+  return trimmed || 'Asia/Kolkata'
+}
+
+export function normalizeWorkingDays(raw: unknown): number[] {
+  let items: unknown[] = []
+  if (Array.isArray(raw)) {
+    items = raw
+  } else if (typeof raw === 'string') {
+    const trimmed = raw.trim().replace(/^\{|\}$/g, '')
+    if (trimmed.length > 0) {
+      items = trimmed.split(',')
+    }
+  }
+  const normalized = Array.from(
+    new Set(
+      items
+        .map((v) => Number(String(v).trim()))
+        .filter((n) => Number.isInteger(n) && n >= 1 && n <= 7)
+    )
+  )
+  return normalized.length > 0 ? normalized : [1, 2, 3, 4, 5]
+}
+
 function mapRowToSchedule(row: AttendanceScheduleRow): AttendanceSchedule {
   return {
     start_time: normalizeTimeHhMm(row.start_time),
     end_time: normalizeTimeHhMm(row.end_time),
     grace_minutes: Number(row.grace_minutes),
-    working_days: Array.isArray(row.working_days) ? row.working_days.map(Number) : [1, 2, 3, 4, 5],
-    timezone: row.timezone,
+    working_days: normalizeWorkingDays(row.working_days),
+    timezone: normalizeScheduleTimezone(row.timezone),
     standard_daily_minutes: Number(row.standard_daily_minutes),
     min_entry_seconds: Number(row.min_entry_seconds),
     updated_at: row.updated_at ? new Date(row.updated_at).toISOString() : null
@@ -93,7 +119,8 @@ export async function updateSchedule(
   }
 
   const previous = await getSchedule()
-  const sortedDays = [...input.working_days].sort((a, b) => a - b)
+  const sortedDays = normalizeWorkingDays(input.working_days).sort((a, b) => a - b)
+  const normalizedTimezone = normalizeScheduleTimezone(input.timezone)
 
   const res = await pool.query<AttendanceScheduleRow>(
     `INSERT INTO attendance_schedules (
@@ -123,7 +150,7 @@ export async function updateSchedule(
       input.end_time,
       input.grace_minutes,
       sortedDays,
-      input.timezone,
+      normalizedTimezone,
       input.standard_daily_minutes,
       input.min_entry_seconds,
       actorId

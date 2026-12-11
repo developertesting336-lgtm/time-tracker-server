@@ -9,7 +9,12 @@ import {
   toLocalDateAndSeconds,
   type AttendanceStatus
 } from './attendanceCalc.js'
-import { getSchedule, type AttendanceSchedule } from './attendanceScheduleService.js'
+import {
+  getSchedule,
+  normalizeScheduleTimezone,
+  normalizeWorkingDays,
+  type AttendanceSchedule
+} from './attendanceScheduleService.js'
 import { parseUtcDateRange } from './reportsService.js'
 import { appendAssignedUserScopeCondition, escapeLikePattern } from './scopeService.js'
 
@@ -35,6 +40,7 @@ export interface DailyAttendanceSummary {
   in_progress: number
   incomplete: number
   off_day: number
+  early_arrival: number
   total: number
 }
 
@@ -49,6 +55,9 @@ export interface DailyAttendanceItem {
   status: AttendanceStatus
   is_late: boolean
   is_early_departure: boolean
+  late_minutes: number
+  early_arrival_minutes: number
+  early_leave_minutes: number
   has_open_entry: boolean
 }
 
@@ -144,7 +153,12 @@ async function fetchClassifiedDailyRows(input: {
     throw new AttendanceServiceError(503, 'Attendance requires PostgreSQL')
   }
 
-  const schedule = await getSchedule()
+  const rawSchedule = await getSchedule()
+  const schedule: AttendanceSchedule = {
+    ...rawSchedule,
+    working_days: normalizeWorkingDays(rawSchedule.working_days),
+    timezone: normalizeScheduleTimezone(rawSchedule.timezone)
+  }
   const nowLocal = toLocalDateAndSeconds(new Date(), schedule.timezone)
   const targetDate = input.date ? input.date.trim() : nowLocal.date
 
@@ -249,6 +263,7 @@ async function fetchClassifiedDailyRows(input: {
     in_progress: 0,
     incomplete: 0,
     off_day: 0,
+    early_arrival: 0,
     total: res.rows.length
   }
 
@@ -271,6 +286,9 @@ async function fetchClassifiedDailyRows(input: {
     if (calc.status !== 'future') {
       summary[calc.status] += 1
     }
+    if (calc.earlyArrivalMinutes > 0) {
+      summary.early_arrival += 1
+    }
 
     return {
       user_id: row.user_id,
@@ -283,6 +301,9 @@ async function fetchClassifiedDailyRows(input: {
       status: calc.status,
       is_late: calc.isLate,
       is_early_departure: calc.isEarlyDeparture,
+      late_minutes: calc.lateMinutes,
+      early_arrival_minutes: calc.earlyArrivalMinutes,
+      early_leave_minutes: calc.earlyLeaveMinutes,
       has_open_entry: hasOpen
     }
   })
@@ -371,7 +392,12 @@ export async function getMonthlyAttendance(input: {
     throw new AttendanceServiceError(503, 'Attendance requires PostgreSQL')
   }
 
-  const schedule = await getSchedule()
+  const rawSchedule = await getSchedule()
+  const schedule: AttendanceSchedule = {
+    ...rawSchedule,
+    working_days: normalizeWorkingDays(rawSchedule.working_days),
+    timezone: normalizeScheduleTimezone(rawSchedule.timezone)
+  }
   const nowLocal = toLocalDateAndSeconds(new Date(), schedule.timezone)
   const currentMonth = nowLocal.date.slice(0, 7)
   const targetMonth = input.month ? input.month.trim() : currentMonth
