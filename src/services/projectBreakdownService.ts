@@ -19,7 +19,6 @@ export interface MyProjectSummaryItem {
   project_id: string | null
   project_name: string
   is_personal: boolean
-  archived: boolean
   entry_count: number
   open_entries_count: number
   total_duration_ms: number
@@ -31,7 +30,6 @@ export interface EmployeeProjectBreakdownItem {
   user_email: string
   project_id: string
   project_name: string
-  archived: boolean
   entry_count: number
   open_entries_count: number
   total_duration_ms: number
@@ -117,7 +115,6 @@ export async function getMyProjectSummary(input: {
     project_id: string | null
     project_name: string
     is_personal: boolean
-    archived: boolean
     entry_count: number
     open_entries_count: number
     total_duration_ms: string
@@ -126,14 +123,13 @@ export async function getMyProjectSummary(input: {
        t.project_id,
        COALESCE(p.name, 'No Project') AS project_name,
        COALESCE(p.is_personal, false) AS is_personal,
-       (p.archived_at IS NOT NULL) AS archived,
        COUNT(*) FILTER (WHERE t.status = 'stopped' AND t.ended_at IS NOT NULL)::int AS entry_count,
        COUNT(*) FILTER (WHERE t.status IN ('running', 'paused'))::int AS open_entries_count,
        COALESCE(SUM(t.duration_ms) FILTER (WHERE t.status = 'stopped' AND t.ended_at IS NOT NULL), 0)::bigint AS total_duration_ms
      FROM time_entries t
      LEFT JOIN projects p ON p.id = t.project_id
      ${whereSql}
-     GROUP BY t.project_id, p.name, p.is_personal, p.archived_at
+     GROUP BY t.project_id, p.name, p.is_personal
      ORDER BY total_duration_ms DESC, project_name ASC, t.project_id ASC`,
     params
   )
@@ -142,7 +138,6 @@ export async function getMyProjectSummary(input: {
     project_id: r.project_id,
     project_name: r.project_name,
     is_personal: Boolean(r.is_personal),
-    archived: Boolean(r.archived),
     entry_count: Number(r.entry_count ?? 0),
     open_entries_count: Number(r.open_entries_count ?? 0),
     total_duration_ms: Number(r.total_duration_ms ?? 0)
@@ -235,7 +230,6 @@ export async function getEmployeeProjectBreakdown(input: {
         COALESCE(u.email, '') AS user_email,
         t.project_id,
         COALESCE(p.name, 'Unknown') AS project_name,
-        (p.archived_at IS NOT NULL) AS archived,
         COUNT(*) FILTER (WHERE t.status = 'stopped' AND t.ended_at IS NOT NULL)::int AS entry_count,
         COUNT(*) FILTER (WHERE t.status IN ('running', 'paused'))::int AS open_entries_count,
         COALESCE(SUM(t.duration_ms) FILTER (WHERE t.status = 'stopped' AND t.ended_at IS NOT NULL), 0)::bigint AS total_duration_ms
@@ -243,7 +237,7 @@ export async function getEmployeeProjectBreakdown(input: {
       JOIN projects p ON p.id = t.project_id
       LEFT JOIN users u ON u.id = t.user_id
       ${whereSql}
-      GROUP BY t.user_id, u.name, u.email, t.project_id, p.name, p.archived_at
+      GROUP BY t.user_id, u.name, u.email, t.project_id, p.name
     )
   `
 
@@ -270,7 +264,6 @@ export async function getEmployeeProjectBreakdown(input: {
       user_email: string
       project_id: string
       project_name: string
-      archived: boolean
       entry_count: number
       open_entries_count: number
       total_duration_ms: string
@@ -300,7 +293,6 @@ export async function getEmployeeProjectBreakdown(input: {
       user_email: r.user_email,
       project_id: r.project_id,
       project_name: r.project_name,
-      archived: Boolean(r.archived),
       entry_count: Number(r.entry_count ?? 0),
       open_entries_count: Number(r.open_entries_count ?? 0),
       total_duration_ms: Number(r.total_duration_ms ?? 0)

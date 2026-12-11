@@ -219,8 +219,7 @@ export const CreateProjectSchema = z.object({
 })
 
 export const UpdateProjectSchema = z.object({
-  name: z.string().trim().min(1, 'Project name cannot be empty').max(100, 'Project name must be at most 100 characters').optional(),
-  archived: z.boolean().optional()
+  name: z.string().trim().min(1, 'Project name cannot be empty').max(100, 'Project name must be at most 100 characters').optional()
 })
 
 export const AddProjectMemberSchema = z.object({

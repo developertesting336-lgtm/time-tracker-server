@@ -1,11 +1,7 @@
 // server/src/services/projectsAdminService.ts
-// Admin project management (paginated list with aggregates, archive/restore, safe delete).
+// Admin project management (paginated list with aggregates, safe delete).
 
-import {
-  getPool,
-  getProjectById,
-  updateProjectById
-} from '../db.js'
+import { getPool } from '../db.js'
 import type { AdminScopeMode, UserRole } from '../types.js'
 import { recordAuditLog } from './auditService.js'
 import { escapeLikePattern } from './scopeService.js'
@@ -19,14 +15,10 @@ export class ProjectAdminServiceError extends Error {
   }
 }
 
-export type ProjectManageStatus = 'active' | 'archived' | 'all'
-
 export interface ManagedProjectItem {
   id: string
   name: string
   is_personal: boolean
-  archived: boolean
-  archived_at: string | null
   created_by: string | null
   created_at: string
   updated_at: string
@@ -57,20 +49,12 @@ export function canHardDeleteProject(
     return { allowed: false, reason: 'Personal projects cannot be deleted' }
   }
   if (entryCount > 0 || taskCount > 0) {
-    return { allowed: false, reason: 'Has time entries or tasks. Archive it instead.' }
+    return {
+      allowed: false,
+      reason: 'This project has time entries or tasks and cannot be deleted.'
+    }
   }
   return { allowed: true }
-}
-
-export function filterArchivedProjects<
-  T extends { archived?: boolean; archived_at?: Date | string | null }
->(items: T[], status: ProjectManageStatus): T[] {
-  if (status === 'all') return items
-  return items.filter((item) => {
-    const isArchived =
-      typeof item.archived === 'boolean' ? item.archived : item.archived_at != null
-    return status === 'archived' ? isArchived : !isArchived
-  })
 }
 
 function requirePool() {
@@ -81,44 +65,17 @@ function requirePool() {
   return pool
 }
 
-async function canAssignedAdminAccessProject(
-  viewerId: string,
-  projectId: string,
-  createdBy: string | null
-): Promise<boolean> {
-  if (createdBy === viewerId) return true
-  const pool = requirePool()
-  const res = await pool.query(
-    `SELECT 1
-     FROM project_members pm
-     LEFT JOIN users u ON u.id = pm.user_id
-     WHERE pm.project_id = $1
-       AND (pm.user_id = $2 OR u.admin_id = $2)
-     LIMIT 1`,
-    [projectId, viewerId]
-  )
-  return (res.rowCount ?? 0) > 0
-}
-
 export async function listManagedProjects(filter: {
   viewerId: string
   viewerRole: UserRole
   viewerScopeMode: AdminScopeMode
   q?: string
-  status?: ProjectManageStatus
   limit: number
   offset: number
 }): Promise<{ total: number; limit: number; offset: number; items: ManagedProjectItem[] }> {
   const pool = requirePool()
   const conditions: string[] = ['p.is_personal = false']
   const params: unknown[] = []
-
-  const status = filter.status ?? 'active'
-  if (status === 'active') {
-    conditions.push('p.archived_at IS NULL')
-  } else if (status === 'archived') {
-    conditions.push('p.archived_at IS NOT NULL')
-  }
 
   if (filter.q && filter.q.trim().length > 0) {
     params.push(`%${escapeLikePattern(filter.q.trim())}%`)
@@ -162,8 +119,6 @@ export async function listManagedProjects(filter: {
     id: string
     name: string
     is_personal: boolean
-    archived: boolean
-    archived_at: Date | null
     created_by: string | null
     created_at: Date
     updated_at: Date
@@ -194,8 +149,6 @@ export async function listManagedProjects(filter: {
        p.id,
        p.name,
        p.is_personal,
-       (p.archived_at IS NOT NULL) AS archived,
-       p.archived_at,
        p.created_by,
        p.created_at,
        p.updated_at,
@@ -207,7 +160,7 @@ export async function listManagedProjects(filter: {
      LEFT JOIN task_counts tc ON tc.project_id = p.id
      LEFT JOIN entry_totals et ON et.project_id = p.id
      ${whereClause}
-     ORDER BY (p.archived_at IS NOT NULL) ASC, p.name ASC
+     ORDER BY p.name ASC
      LIMIT $${limitParam} OFFSET $${offsetParam}`,
     [...params, filter.limit, filter.offset]
   )
@@ -220,8 +173,6 @@ export async function listManagedProjects(filter: {
       id: row.id,
       name: row.name,
       is_personal: Boolean(row.is_personal),
-      archived: Boolean(row.archived),
-      archived_at: row.archived_at ? new Date(row.archived_at).toISOString() : null,
       created_by: row.created_by,
       created_at: new Date(row.created_at).toISOString(),
       updated_at: new Date(row.updated_at).toISOString(),
@@ -230,48 +181,6 @@ export async function listManagedProjects(filter: {
       tracked_seconds: Number(row.tracked_seconds ?? 0)
     }))
   }
-}
-
-export async function setProjectArchived(input: {
-  projectId: string
-  archived: boolean
-  actorId: string
-  actorRole: UserRole
-  actorScopeMode: AdminScopeMode
-}) {
-  requirePool()
-  const project = await getProjectById(input.projectId)
-  if (!project) {
-    throw new ProjectAdminServiceError(404, 'Project not found')
-  }
-  if (project.is_personal || isPersonalProjectId(project.id)) {
-    throw new ProjectAdminServiceError(400, 'Personal projects cannot be modified or archived')
-  }
-  if (input.actorRole === 'admin' && input.actorScopeMode === 'assigned') {
-    const allowed = await canAssignedAdminAccessProject(
-      input.actorId,
-      project.id,
-      project.created_by
-    )
-    if (!allowed) {
-      throw new ProjectAdminServiceError(403, 'Forbidden: project is outside your admin scope')
-    }
-  }
-
-  const updated = await updateProjectById(input.projectId, { archived: input.archived })
-  if (!updated) {
-    throw new ProjectAdminServiceError(404, 'Project not found')
-  }
-
-  await recordAuditLog({
-    actorId: input.actorId,
-    action: input.archived ? 'project.archive' : 'project.restore',
-    targetType: 'project',
-    targetId: input.projectId,
-    metadata: { name: project.name }
-  })
-
-  return updated
 }
 
 export async function deleteProject(input: {
@@ -340,7 +249,10 @@ export async function deleteProject(input: {
     )
     if (!check.allowed) {
       await client.query('ROLLBACK')
-      throw new ProjectAdminServiceError(409, check.reason ?? 'Has time entries or tasks. Archive it instead.')
+      throw new ProjectAdminServiceError(
+        409,
+        check.reason ?? 'This project has time entries or tasks and cannot be deleted.'
+      )
     }
 
     await client.query(`DELETE FROM project_members WHERE project_id = $1`, [input.projectId])

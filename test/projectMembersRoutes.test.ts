@@ -73,7 +73,13 @@ vi.mock('../src/db.js', () => ({
   getProjectById: (...args: unknown[]) => mockGetProjectById(...(args as [string])),
   getProjectMemberRole: (...args: unknown[]) => mockGetProjectMemberRole(...(args as [string, string])),
   upsertProjectMember: (...args: unknown[]) => mockUpsertProjectMember(...(args as [string, string, string])),
-  removeProjectMember: (...args: unknown[]) => mockRemoveProjectMember(...(args as []))
+  removeProjectMember: (...args: unknown[]) => mockRemoveProjectMember(...(args as [])),
+  updateProjectById: vi.fn(async (id: string, updates: { name?: string }) => ({
+    id,
+    name: updates.name ?? 'Alpha',
+    is_personal: false,
+    updated_at: new Date()
+  }))
 }))
 
 vi.mock('../src/services/scopeService.js', async (importOriginal) => {
@@ -93,7 +99,7 @@ function tok(userId: string, role: 'user' | 'manager' | 'admin' | 'super_admin')
   return signAccessToken({ sub: userId, did: `dev-${userId}`, role }).token
 }
 
-describe('project members scope, archived, and assignable-users routes', () => {
+describe('project members scope, legacy archived_at tolerance, and assignable-users routes', () => {
   beforeEach(() => {
     vi.clearAllMocks()
     mockGetProjectById.mockResolvedValue({
@@ -101,7 +107,6 @@ describe('project members scope, archived, and assignable-users routes', () => {
       name: 'Alpha',
       owner_id: null,
       is_personal: false,
-      archived_at: null,
       created_by: IDS.adminAll,
       updated_at: new Date()
     })
@@ -138,12 +143,12 @@ describe('project members scope, archived, and assignable-users routes', () => {
     expect(okRes.status).toBe(201)
   })
 
-  it('rejects POST on archived project with 409 for authorized caller, 403 for unauthorized caller, and allows DELETE on archived', async () => {
+  it('allows POST and DELETE on a project with legacy archived_at set and blocks unauthorized callers with 403', async () => {
     const app = createApp()
     const adminTok = tok(IDS.adminAll, 'admin')
     mockGetProjectById.mockResolvedValue({
       id: 'proj_arch',
-      name: 'Archived',
+      name: 'Legacy Archived',
       owner_id: null,
       is_personal: false,
       archived_at: new Date(),
@@ -168,12 +173,22 @@ describe('project members scope, archived, and assignable-users routes', () => {
       .post('/api/projects/proj_arch/members')
       .set('Authorization', `Bearer ${adminTok}`)
       .send({ user_id: IDS.targetInScope })
-    expect(addRes.status).toBe(409)
+    expect(addRes.status).toBe(201)
 
     const delRes = await request(app)
       .delete(`/api/projects/proj_arch/members/${IDS.targetInScope}`)
       .set('Authorization', `Bearer ${adminTok}`)
     expect(delRes.status).toBe(200)
+  })
+
+  it('ignores legacy archived field on PATCH /api/projects/:id without returning 400', async () => {
+    const app = createApp()
+    const adminTok = tok(IDS.adminAll, 'admin')
+    const patchRes = await request(app)
+      .patch('/api/projects/proj_1')
+      .set('Authorization', `Bearer ${adminTok}`)
+      .send({ archived: true })
+    expect(patchRes.status).toBe(200)
   })
 
   it('keeps all-scope admin and project-manager rules working unchanged', async () => {
@@ -234,7 +249,6 @@ describe('project members scope, archived, and assignable-users routes', () => {
       name: 'Personal',
       owner_id: IDS.user,
       is_personal: true,
-      archived_at: null,
       created_by: IDS.user,
       updated_at: new Date()
     })
