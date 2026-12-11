@@ -71,6 +71,8 @@ export interface DailyAttendanceResult {
   status: AttendanceStatus
   isLate: boolean
   isEarlyDeparture: boolean
+  earlyArrivalMinutes: number
+  earlyLeaveMinutes: number
 }
 
 export function parseHhMmToSeconds(hhmm: string): number {
@@ -128,7 +130,9 @@ export function computeDailyAttendanceFromAggregates(
       overtimeMs: 0,
       status: 'future',
       isLate: false,
-      isEarlyDeparture: false
+      isEarlyDeparture: false,
+      earlyArrivalMinutes: 0,
+      earlyLeaveMinutes: 0
     }
   }
 
@@ -160,7 +164,9 @@ export function computeDailyAttendanceFromAggregates(
       overtimeMs: 0,
       status: 'off_day',
       isLate: false,
-      isEarlyDeparture: false
+      isEarlyDeparture: false,
+      earlyArrivalMinutes: 0,
+      earlyLeaveMinutes: 0
     }
   }
 
@@ -180,7 +186,9 @@ export function computeDailyAttendanceFromAggregates(
       overtimeMs,
       status,
       isLate: false,
-      isEarlyDeparture: false
+      isEarlyDeparture: false,
+      earlyArrivalMinutes: 0,
+      earlyLeaveMinutes: 0
     }
   }
 
@@ -192,6 +200,10 @@ export function computeDailyAttendanceFromAggregates(
         : toLocalDateAndSeconds(firstCheckInInstant, input.schedule.timezone).seconds
   }
   const isLate = resolvedFirstCheckInSec !== null && resolvedFirstCheckInSec > graceDeadlineSec
+  const earlyArrivalMinutes =
+    resolvedFirstCheckInSec !== null && resolvedFirstCheckInSec < startSec
+      ? Math.floor((startSec - resolvedFirstCheckInSec) / 60)
+      : 0
 
   if (input.hasOpenEntry) {
     return {
@@ -201,11 +213,14 @@ export function computeDailyAttendanceFromAggregates(
       overtimeMs,
       status: input.isToday ? 'in_progress' : 'incomplete',
       isLate,
-      isEarlyDeparture: false
+      isEarlyDeparture: false,
+      earlyArrivalMinutes,
+      earlyLeaveMinutes: 0
     }
   }
 
   let isEarlyDeparture = false
+  let earlyLeaveMinutes = 0
   const canEvaluateEarly = !(input.isToday && input.nowLocalSeconds < endSec)
   if (canEvaluateEarly && input.lastQualifyingEndedAt) {
     const endedLocal =
@@ -219,6 +234,7 @@ export function computeDailyAttendanceFromAggregates(
 
     if (endedLocal.date === input.date && endedLocal.seconds < endSec) {
       isEarlyDeparture = true
+      earlyLeaveMinutes = Math.floor((endSec - endedLocal.seconds) / 60)
     }
   }
 
@@ -238,7 +254,9 @@ export function computeDailyAttendanceFromAggregates(
     overtimeMs,
     status,
     isLate,
-    isEarlyDeparture
+    isEarlyDeparture,
+    earlyArrivalMinutes,
+    earlyLeaveMinutes
   }
 }
 

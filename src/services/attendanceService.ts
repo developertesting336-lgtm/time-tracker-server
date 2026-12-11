@@ -40,6 +40,7 @@ export interface DailyAttendanceSummary {
   in_progress: number
   incomplete: number
   off_day: number
+  early_arrival: number
   total: number
 }
 
@@ -54,6 +55,8 @@ export interface DailyAttendanceItem {
   status: AttendanceStatus
   is_late: boolean
   is_early_departure: boolean
+  early_arrival_minutes: number
+  early_leave_minutes: number
   has_open_entry: boolean
 }
 
@@ -259,6 +262,7 @@ async function fetchClassifiedDailyRows(input: {
     in_progress: 0,
     incomplete: 0,
     off_day: 0,
+    early_arrival: 0,
     total: res.rows.length
   }
 
@@ -281,6 +285,9 @@ async function fetchClassifiedDailyRows(input: {
     if (calc.status !== 'future') {
       summary[calc.status] += 1
     }
+    if (calc.earlyArrivalMinutes > 0) {
+      summary.early_arrival += 1
+    }
 
     return {
       user_id: row.user_id,
@@ -293,6 +300,8 @@ async function fetchClassifiedDailyRows(input: {
       status: calc.status,
       is_late: calc.isLate,
       is_early_departure: calc.isEarlyDeparture,
+      early_arrival_minutes: calc.earlyArrivalMinutes,
+      early_leave_minutes: calc.earlyLeaveMinutes,
       has_open_entry: hasOpen
     }
   })
