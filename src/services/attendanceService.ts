@@ -41,6 +41,7 @@ export interface DailyAttendanceSummary {
   incomplete: number
   off_day: number
   early_arrival: number
+  checked_in: number
   total: number
 }
 
@@ -132,6 +133,15 @@ function getIsoWeekday(yyyyMmDd: string): number {
   const jsDay = new Date(Date.UTC(y, m - 1, d)).getUTCDay()
   return jsDay === 0 ? 7 : jsDay
 }
+
+const CHECKED_IN_STATUSES = new Set<AttendanceStatus>([
+  'present',
+  'late',
+  'early_departure',
+  'late_early',
+  'in_progress',
+  'incomplete'
+])
 
 async function fetchClassifiedDailyRows(input: {
   viewerId: string
@@ -264,6 +274,7 @@ async function fetchClassifiedDailyRows(input: {
     incomplete: 0,
     off_day: 0,
     early_arrival: 0,
+    checked_in: 0,
     total: res.rows.length
   }
 
@@ -285,6 +296,9 @@ async function fetchClassifiedDailyRows(input: {
 
     if (calc.status !== 'future') {
       summary[calc.status] += 1
+    }
+    if (CHECKED_IN_STATUSES.has(calc.status)) {
+      summary.checked_in += 1
     }
     if (calc.earlyArrivalMinutes > 0) {
       summary.early_arrival += 1
