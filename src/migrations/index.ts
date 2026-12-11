@@ -540,6 +540,18 @@ export const MIGRATIONS: Migration[] = [
         END IF;
       END $$;
     `
+  },
+  {
+    version: 16,
+    name: 'attendance_schedule_default_ist',
+    sql: `
+      ALTER TABLE attendance_schedules
+        ALTER COLUMN timezone SET DEFAULT 'Asia/Kolkata';
+
+      UPDATE attendance_schedules
+      SET timezone = 'Asia/Kolkata'
+      WHERE id = 1 AND timezone = 'UTC' AND updated_by IS NULL;
+    `
   }
 ]
 

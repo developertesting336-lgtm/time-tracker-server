@@ -21,7 +21,7 @@ export const DEFAULT_ATTENDANCE_SCHEDULE: AttendanceSchedule = {
   end_time: '18:00',
   grace_minutes: 15,
   working_days: [1, 2, 3, 4, 5],
-  timezone: 'UTC',
+  timezone: 'Asia/Kolkata',
   standard_daily_minutes: 480,
   min_entry_seconds: 60,
   updated_at: null

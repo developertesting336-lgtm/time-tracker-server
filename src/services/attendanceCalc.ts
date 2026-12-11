@@ -17,9 +17,9 @@ export interface AttendanceEntryInput {
   started_at: Date | string
   ended_at: Date | string
   duration_ms: number
-  startedLocalMinutes?: number
+  startedLocalSeconds?: number
   endedLocalDate?: string
-  endedLocalMinutes?: number
+  endedLocalSeconds?: number
 }
 
 export interface AttendanceScheduleCalc {
@@ -36,12 +36,30 @@ export interface DailyAttendanceInput {
   isWorkingDay: boolean
   isFuture: boolean
   isToday: boolean
-  nowLocalMinutes: number
+  nowLocalSeconds: number
   qualifyingEntries: AttendanceEntryInput[]
   allStoppedDurationMs: number
   hasOpenEntry: boolean
   openEntryStartedAt: Date | string | null
-  openEntryStartedLocalMinutes?: number
+  openEntryStartedLocalSeconds?: number
+  schedule: AttendanceScheduleCalc
+}
+
+export interface DailyAttendanceAggregateInput {
+  date: string
+  isWorkingDay: boolean
+  isFuture: boolean
+  isToday: boolean
+  nowLocalSeconds: number
+  firstQualifyingStartedAt: Date | string | null
+  lastQualifyingEndedAt: Date | string | null
+  allStoppedDurationMs: number
+  hasOpenEntry: boolean
+  earliestOpenStartedAt: Date | string | null
+  firstQualifyingStartedLocalSeconds?: number
+  lastQualifyingEndedLocalDate?: string
+  lastQualifyingEndedLocalSeconds?: number
+  earliestOpenStartedLocalSeconds?: number
   schedule: AttendanceScheduleCalc
 }
 
@@ -55,17 +73,17 @@ export interface DailyAttendanceResult {
   isEarlyDeparture: boolean
 }
 
-export function parseHhMmToMinutes(hhmm: string): number {
+export function parseHhMmToSeconds(hhmm: string): number {
   const [hStr, mStr] = hhmm.trim().split(':')
   const h = Number(hStr)
   const m = Number(mStr)
-  return h * 60 + m
+  return (h * 60 + m) * 60
 }
 
-export function toLocalDateAndMinutes(
+export function toLocalDateAndSeconds(
   instant: Date | string,
   timeZone: string
-): { date: string; minutes: number } {
+): { date: string; seconds: number } {
   const d = instant instanceof Date ? instant : new Date(instant)
   const formatter = new Intl.DateTimeFormat('en-US', {
     timeZone,
@@ -74,6 +92,7 @@ export function toLocalDateAndMinutes(
     day: '2-digit',
     hour: '2-digit',
     minute: '2-digit',
+    second: '2-digit',
     hour12: false
   })
   const parts = formatter.formatToParts(d)
@@ -83,9 +102,10 @@ export function toLocalDateAndMinutes(
   }
   const hour = Number(map.hour) === 24 ? 0 : Number(map.hour)
   const minute = Number(map.minute)
+  const second = Number(map.second)
   return {
     date: `${map.year}-${map.month}-${map.day}`,
-    minutes: hour * 60 + minute
+    seconds: hour * 3600 + minute * 60 + second
   }
 }
 
@@ -97,7 +117,9 @@ function toMs(instant: Date | string): number {
   return instant instanceof Date ? instant.getTime() : new Date(instant).getTime()
 }
 
-export function computeDailyAttendance(input: DailyAttendanceInput): DailyAttendanceResult {
+export function computeDailyAttendanceFromAggregates(
+  input: DailyAttendanceAggregateInput
+): DailyAttendanceResult {
   if (input.isFuture) {
     return {
       firstCheckIn: null,
@@ -110,43 +132,24 @@ export function computeDailyAttendance(input: DailyAttendanceInput): DailyAttend
     }
   }
 
-  const minMs = input.schedule.min_entry_seconds * 1000
-  const qualifying = input.qualifyingEntries.filter((e) => e.duration_ms >= minMs)
+  // Earliest check-in across qualifying stopped entries and open entry
+  let firstCheckInInstant: Date | string | null = input.firstQualifyingStartedAt
+  let firstCheckInLocalSeconds: number | undefined = input.firstQualifyingStartedLocalSeconds
 
-  // Determine earliest check-in among qualifying stopped entries and open entry
-  let firstCheckInInstant: Date | string | null = null
-  let firstCheckInLocalMinutes: number | null = null
-
-  for (const e of qualifying) {
-    if (!firstCheckInInstant || toMs(e.started_at) < toMs(firstCheckInInstant)) {
-      firstCheckInInstant = e.started_at
-      firstCheckInLocalMinutes =
-        typeof e.startedLocalMinutes === 'number'
-          ? e.startedLocalMinutes
-          : toLocalDateAndMinutes(e.started_at, input.schedule.timezone).minutes
-    }
-  }
-
-  if (input.hasOpenEntry && input.openEntryStartedAt) {
-    if (!firstCheckInInstant || toMs(input.openEntryStartedAt) < toMs(firstCheckInInstant)) {
-      firstCheckInInstant = input.openEntryStartedAt
-      firstCheckInLocalMinutes =
-        typeof input.openEntryStartedLocalMinutes === 'number'
-          ? input.openEntryStartedLocalMinutes
-          : toLocalDateAndMinutes(input.openEntryStartedAt, input.schedule.timezone).minutes
-    }
-  }
-
-  // Determine latest check-out among qualifying stopped entries
-  let lastCheckOutEntry: AttendanceEntryInput | null = null
-  for (const e of qualifying) {
-    if (!lastCheckOutEntry || toMs(e.ended_at) > toMs(lastCheckOutEntry.ended_at)) {
-      lastCheckOutEntry = e
+  if (input.hasOpenEntry && input.earliestOpenStartedAt) {
+    if (
+      !firstCheckInInstant ||
+      toMs(input.earliestOpenStartedAt) < toMs(firstCheckInInstant)
+    ) {
+      firstCheckInInstant = input.earliestOpenStartedAt
+      firstCheckInLocalSeconds = input.earliestOpenStartedLocalSeconds
     }
   }
 
   const firstCheckIn = firstCheckInInstant ? toIsoString(firstCheckInInstant) : null
-  const lastCheckOut = lastCheckOutEntry ? toIsoString(lastCheckOutEntry.ended_at) : null
+  const lastCheckOut = input.lastQualifyingEndedAt
+    ? toIsoString(input.lastQualifyingEndedAt)
+    : null
   const totalDurationMs = Math.max(0, input.allStoppedDurationMs)
 
   if (!input.isWorkingDay) {
@@ -161,16 +164,15 @@ export function computeDailyAttendance(input: DailyAttendanceInput): DailyAttend
     }
   }
 
-  const startMin = parseHhMmToMinutes(input.schedule.start_time)
-  const endMin = parseHhMmToMinutes(input.schedule.end_time)
-  const graceDeadlineMin = startMin + input.schedule.grace_minutes
+  const startSec = parseHhMmToSeconds(input.schedule.start_time)
+  const endSec = parseHhMmToSeconds(input.schedule.end_time)
+  const graceDeadlineSec = startSec + input.schedule.grace_minutes * 60
   const standardMs = input.schedule.standard_daily_minutes * 60_000
   const overtimeMs = Math.max(0, totalDurationMs - standardMs)
 
-  // No qualifying stopped entries and no open entry
-  if (qualifying.length === 0 && !input.hasOpenEntry) {
+  if (!input.firstQualifyingStartedAt && !input.hasOpenEntry) {
     const status: AttendanceStatus =
-      input.isToday && input.nowLocalMinutes < endMin ? 'not_checked_in' : 'absent'
+      input.isToday && input.nowLocalSeconds < endSec ? 'not_checked_in' : 'absent'
     return {
       firstCheckIn: null,
       lastCheckOut: null,
@@ -182,9 +184,15 @@ export function computeDailyAttendance(input: DailyAttendanceInput): DailyAttend
     }
   }
 
-  const isLate = firstCheckInLocalMinutes !== null && firstCheckInLocalMinutes > graceDeadlineMin
+  let resolvedFirstCheckInSec: number | null = null
+  if (firstCheckInInstant) {
+    resolvedFirstCheckInSec =
+      typeof firstCheckInLocalSeconds === 'number'
+        ? firstCheckInLocalSeconds
+        : toLocalDateAndSeconds(firstCheckInInstant, input.schedule.timezone).seconds
+  }
+  const isLate = resolvedFirstCheckInSec !== null && resolvedFirstCheckInSec > graceDeadlineSec
 
-  // Open entry present (today -> in_progress, past day -> incomplete); early departure not evaluated
   if (input.hasOpenEntry) {
     return {
       firstCheckIn,
@@ -197,21 +205,19 @@ export function computeDailyAttendance(input: DailyAttendanceInput): DailyAttend
     }
   }
 
-  // Stopped qualifying entries present and no open entry
   let isEarlyDeparture = false
-  const canEvaluateEarly = !(input.isToday && input.nowLocalMinutes < endMin)
-  if (canEvaluateEarly && lastCheckOutEntry) {
+  const canEvaluateEarly = !(input.isToday && input.nowLocalSeconds < endSec)
+  if (canEvaluateEarly && input.lastQualifyingEndedAt) {
     const endedLocal =
-      typeof lastCheckOutEntry.endedLocalMinutes === 'number' &&
-      typeof lastCheckOutEntry.endedLocalDate === 'string'
+      typeof input.lastQualifyingEndedLocalSeconds === 'number' &&
+      typeof input.lastQualifyingEndedLocalDate === 'string'
         ? {
-            date: lastCheckOutEntry.endedLocalDate,
-            minutes: lastCheckOutEntry.endedLocalMinutes
+            date: input.lastQualifyingEndedLocalDate,
+            seconds: input.lastQualifyingEndedLocalSeconds
           }
-        : toLocalDateAndMinutes(lastCheckOutEntry.ended_at, input.schedule.timezone)
+        : toLocalDateAndSeconds(input.lastQualifyingEndedAt, input.schedule.timezone)
 
-    // Only early if check-out happened on the same local date before end_time
-    if (endedLocal.date === input.date && endedLocal.minutes < endMin) {
+    if (endedLocal.date === input.date && endedLocal.seconds < endSec) {
       isEarlyDeparture = true
     }
   }
@@ -234,4 +240,39 @@ export function computeDailyAttendance(input: DailyAttendanceInput): DailyAttend
     isLate,
     isEarlyDeparture
   }
+}
+
+export function computeDailyAttendance(input: DailyAttendanceInput): DailyAttendanceResult {
+  const minMs = input.schedule.min_entry_seconds * 1000
+  const qualifying = input.qualifyingEntries.filter((e) => e.duration_ms >= minMs)
+
+  let firstEntry: AttendanceEntryInput | null = null
+  let lastEntry: AttendanceEntryInput | null = null
+
+  for (const e of qualifying) {
+    if (!firstEntry || toMs(e.started_at) < toMs(firstEntry.started_at)) {
+      firstEntry = e
+    }
+    if (!lastEntry || toMs(e.ended_at) > toMs(lastEntry.ended_at)) {
+      lastEntry = e
+    }
+  }
+
+  return computeDailyAttendanceFromAggregates({
+    date: input.date,
+    isWorkingDay: input.isWorkingDay,
+    isFuture: input.isFuture,
+    isToday: input.isToday,
+    nowLocalSeconds: input.nowLocalSeconds,
+    firstQualifyingStartedAt: firstEntry ? firstEntry.started_at : null,
+    lastQualifyingEndedAt: lastEntry ? lastEntry.ended_at : null,
+    allStoppedDurationMs: input.allStoppedDurationMs,
+    hasOpenEntry: input.hasOpenEntry,
+    earliestOpenStartedAt: input.openEntryStartedAt,
+    firstQualifyingStartedLocalSeconds: firstEntry?.startedLocalSeconds,
+    lastQualifyingEndedLocalDate: lastEntry?.endedLocalDate,
+    lastQualifyingEndedLocalSeconds: lastEntry?.endedLocalSeconds,
+    earliestOpenStartedLocalSeconds: input.openEntryStartedLocalSeconds,
+    schedule: input.schedule
+  })
 }

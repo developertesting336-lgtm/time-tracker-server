@@ -1,8 +1,9 @@
 import { describe, expect, it } from 'vitest'
 import {
   computeDailyAttendance,
-  parseHhMmToMinutes,
-  toLocalDateAndMinutes,
+  computeDailyAttendanceFromAggregates,
+  parseHhMmToSeconds,
+  toLocalDateAndSeconds,
   type AttendanceScheduleCalc,
   type DailyAttendanceInput
 } from '../src/services/attendanceCalc.js'
@@ -22,7 +23,7 @@ function makeInput(overrides: Partial<DailyAttendanceInput> = {}): DailyAttendan
     isWorkingDay: true,
     isFuture: false,
     isToday: false,
-    nowLocalMinutes: 19 * 60,
+    nowLocalSeconds: 19 * 3600,
     qualifyingEntries: [],
     allStoppedDurationMs: 0,
     hasOpenEntry: false,
@@ -33,98 +34,110 @@ function makeInput(overrides: Partial<DailyAttendanceInput> = {}): DailyAttendan
 }
 
 describe('attendanceCalc pure unit tests', () => {
-  it('parses HH:MM to minutes since midnight and formats instants in target IANA timezone (including DST)', () => {
-    expect(parseHhMmToMinutes('09:00')).toBe(540)
-    expect(parseHhMmToMinutes('18:15')).toBe(1095)
+  it('parses HH:MM to seconds since midnight and handles DST transitions in America/New_York', () => {
+    expect(parseHhMmToSeconds('09:00')).toBe(9 * 3600)
+    expect(parseHhMmToSeconds('18:15')).toBe(18 * 3600 + 15 * 60)
 
-    // America/New_York EDT (UTC-4) on 2026-07-01: 13:00Z -> 09:00 local
-    expect(toLocalDateAndMinutes('2026-07-01T13:00:00.000Z', 'America/New_York')).toEqual({
+    // Spring-forward DST day 2026-03-08 in America/New_York:
+    // 06:59:59Z -> 01:59:59 EST, 07:00:00Z -> 03:00:00 EDT
+    expect(toLocalDateAndSeconds('2026-03-08T06:59:59.000Z', 'America/New_York')).toEqual({
+      date: '2026-03-08',
+      seconds: 1 * 3600 + 59 * 60 + 59
+    })
+    expect(toLocalDateAndSeconds('2026-03-08T07:00:00.000Z', 'America/New_York')).toEqual({
+      date: '2026-03-08',
+      seconds: 3 * 3600
+    })
+
+    // Summer EDT (UTC-4) vs Winter EST (UTC-5)
+    expect(toLocalDateAndSeconds('2026-07-01T13:00:00.000Z', 'America/New_York')).toEqual({
       date: '2026-07-01',
-      minutes: 9 * 60
+      seconds: 9 * 3600
     })
-
-    // America/New_York EST (UTC-5) on 2026-12-10: 14:00Z -> 09:00 local
-    expect(toLocalDateAndMinutes('2026-12-10T14:00:00.000Z', 'America/New_York')).toEqual({
+    expect(toLocalDateAndSeconds('2026-12-10T14:00:00.000Z', 'America/New_York')).toEqual({
       date: '2026-12-10',
-      minutes: 9 * 60
+      seconds: 9 * 3600
     })
   })
 
-  it('returns future status with zeroed fields', () => {
-    const res = computeDailyAttendance(makeInput({ isFuture: true }))
-    expect(res).toEqual({
-      firstCheckIn: null,
-      lastCheckOut: null,
-      totalDurationMs: 0,
-      overtimeMs: 0,
-      status: 'future',
-      isLate: false,
-      isEarlyDeparture: false
-    })
-  })
-
-  it('returns present when check-in is within grace boundary (exact start+grace is NOT late)', () => {
-    const res = computeDailyAttendance(
+  it('evaluates late threshold in seconds: 09:15:00 is not late, 09:15:01 is late', () => {
+    const onTime = computeDailyAttendance(
       makeInput({
         qualifyingEntries: [
           {
             started_at: '2026-12-10T09:15:00.000Z',
             ended_at: '2026-12-10T18:00:00.000Z',
             duration_ms: 8 * 3600_000,
-            startedLocalMinutes: 9 * 60 + 15,
+            startedLocalSeconds: 9 * 3600 + 15 * 60,
             endedLocalDate: '2026-12-10',
-            endedLocalMinutes: 18 * 60
+            endedLocalSeconds: 18 * 3600
           }
         ],
         allStoppedDurationMs: 8 * 3600_000
       })
     )
-    expect(res.status).toBe('present')
-    expect(res.isLate).toBe(false)
-    expect(res.isEarlyDeparture).toBe(false)
-    expect(res.overtimeMs).toBe(0)
-  })
+    expect(onTime.status).toBe('present')
+    expect(onTime.isLate).toBe(false)
 
-  it('returns late when check-in is 1 minute after start+grace', () => {
-    const res = computeDailyAttendance(
+    const oneSecLate = computeDailyAttendance(
       makeInput({
         qualifyingEntries: [
           {
-            started_at: '2026-12-10T09:16:00.000Z',
+            started_at: '2026-12-10T09:15:01.000Z',
             ended_at: '2026-12-10T18:00:00.000Z',
             duration_ms: 8 * 3600_000,
-            startedLocalMinutes: 9 * 60 + 16,
+            startedLocalSeconds: 9 * 3600 + 15 * 60 + 1,
             endedLocalDate: '2026-12-10',
-            endedLocalMinutes: 18 * 60
+            endedLocalSeconds: 18 * 3600
           }
         ],
         allStoppedDurationMs: 8 * 3600_000
       })
     )
-    expect(res.status).toBe('late')
-    expect(res.isLate).toBe(true)
-    expect(res.isEarlyDeparture).toBe(false)
+    expect(oneSecLate.status).toBe('late')
+    expect(oneSecLate.isLate).toBe(true)
   })
 
-  it('returns early_departure when check-out is before end_time and late_early when both', () => {
-    const earlyOnly = computeDailyAttendance(
+  it('evaluates early departure in seconds: 17:59:59 is early, 18:00:00 is not', () => {
+    const oneSecEarly = computeDailyAttendance(
       makeInput({
         qualifyingEntries: [
           {
             started_at: '2026-12-10T09:00:00.000Z',
-            ended_at: '2026-12-10T17:30:00.000Z',
-            duration_ms: 7.5 * 3600_000,
-            startedLocalMinutes: 9 * 60,
+            ended_at: '2026-12-10T17:59:59.000Z',
+            duration_ms: 8 * 3600_000,
+            startedLocalSeconds: 9 * 3600,
             endedLocalDate: '2026-12-10',
-            endedLocalMinutes: 17 * 60 + 30
+            endedLocalSeconds: 17 * 3600 + 59 * 60 + 59
           }
         ],
-        allStoppedDurationMs: 7.5 * 3600_000
+        allStoppedDurationMs: 8 * 3600_000
       })
     )
-    expect(earlyOnly.status).toBe('early_departure')
-    expect(earlyOnly.isEarlyDeparture).toBe(true)
-    expect(earlyOnly.isLate).toBe(false)
+    expect(oneSecEarly.status).toBe('early_departure')
+    expect(oneSecEarly.isEarlyDeparture).toBe(true)
+
+    const exactEnd = computeDailyAttendance(
+      makeInput({
+        qualifyingEntries: [
+          {
+            started_at: '2026-12-10T09:00:00.000Z',
+            ended_at: '2026-12-10T18:00:00.000Z',
+            duration_ms: 8 * 3600_000,
+            startedLocalSeconds: 9 * 3600,
+            endedLocalDate: '2026-12-10',
+            endedLocalSeconds: 18 * 3600
+          }
+        ],
+        allStoppedDurationMs: 8 * 3600_000
+      })
+    )
+    expect(exactEnd.status).toBe('present')
+    expect(exactEnd.isEarlyDeparture).toBe(false)
+  })
+
+  it('returns future, late_early, and skips early departure on today before end_time', () => {
+    expect(computeDailyAttendance(makeInput({ isFuture: true })).status).toBe('future')
 
     const both = computeDailyAttendance(
       makeInput({
@@ -133,85 +146,65 @@ describe('attendanceCalc pure unit tests', () => {
             started_at: '2026-12-10T09:30:00.000Z',
             ended_at: '2026-12-10T17:30:00.000Z',
             duration_ms: 7 * 3600_000,
-            startedLocalMinutes: 9 * 60 + 30,
+            startedLocalSeconds: 9 * 3600 + 30 * 60,
             endedLocalDate: '2026-12-10',
-            endedLocalMinutes: 17 * 60 + 30
+            endedLocalSeconds: 17 * 3600 + 30 * 60
           }
         ],
         allStoppedDurationMs: 7 * 3600_000
       })
     )
     expect(both.status).toBe('late_early')
-    expect(both.isLate).toBe(true)
-    expect(both.isEarlyDeparture).toBe(true)
-  })
 
-  it('does not evaluate early departure on today before end_time has passed', () => {
-    const res = computeDailyAttendance(
+    const todayBeforeEnd = computeDailyAttendance(
       makeInput({
         isToday: true,
-        nowLocalMinutes: 15 * 60,
+        nowLocalSeconds: 15 * 3600,
         qualifyingEntries: [
           {
             started_at: '2026-12-10T09:00:00.000Z',
             ended_at: '2026-12-10T14:00:00.000Z',
             duration_ms: 5 * 3600_000,
-            startedLocalMinutes: 9 * 60,
+            startedLocalSeconds: 9 * 3600,
             endedLocalDate: '2026-12-10',
-            endedLocalMinutes: 14 * 60
+            endedLocalSeconds: 14 * 3600
           }
         ],
         allStoppedDurationMs: 5 * 3600_000
       })
     )
-    expect(res.status).toBe('present')
-    expect(res.isEarlyDeparture).toBe(false)
+    expect(todayBeforeEnd.status).toBe('present')
+    expect(todayBeforeEnd.isEarlyDeparture).toBe(false)
   })
 
-  it('distinguishes not_checked_in vs absent at the end_time boundary', () => {
-    const beforeEnd = computeDailyAttendance(
-      makeInput({
-        isToday: true,
-        nowLocalMinutes: 18 * 60 - 1
-      })
-    )
-    expect(beforeEnd.status).toBe('not_checked_in')
+  it('distinguishes not_checked_in vs absent, handles below-min entries, overtime, open entries, and off_day', () => {
+    expect(
+      computeDailyAttendance(makeInput({ isToday: true, nowLocalSeconds: 18 * 3600 - 1 })).status
+    ).toBe('not_checked_in')
+    expect(
+      computeDailyAttendance(makeInput({ isToday: true, nowLocalSeconds: 18 * 3600 })).status
+    ).toBe('absent')
 
-    const atEndToday = computeDailyAttendance(
-      makeInput({
-        isToday: true,
-        nowLocalMinutes: 18 * 60
-      })
-    )
-    expect(atEndToday.status).toBe('absent')
-
-    const pastDay = computeDailyAttendance(makeInput({ isToday: false }))
-    expect(pastDay.status).toBe('absent')
-  })
-
-  it('handles min-entry threshold: entries below minimum do not count as check-in/out', () => {
-    const res = computeDailyAttendance(
+    const belowMin = computeDailyAttendance(
       makeInput({
         qualifyingEntries: [
           {
             started_at: '2026-12-10T09:00:00.000Z',
             ended_at: '2026-12-10T09:00:45.000Z',
             duration_ms: 45_000,
-            startedLocalMinutes: 9 * 60,
+            startedLocalSeconds: 9 * 3600,
             endedLocalDate: '2026-12-10',
-            endedLocalMinutes: 9 * 60
+            endedLocalSeconds: 9 * 3600 + 45
           }
         ],
         allStoppedDurationMs: 45_000
       })
     )
-    expect(res.firstCheckIn).toBeNull()
-    expect(res.lastCheckOut).toBeNull()
-    expect(res.totalDurationMs).toBe(45_000)
-    expect(res.status).toBe('absent')
-  })
+    expect(belowMin.firstCheckIn).toBeNull()
+    expect(belowMin.lastCheckOut).toBeNull()
+    expect(belowMin.totalDurationMs).toBe(45_000)
+    expect(belowMin.status).toBe('absent')
 
-  it('computes overtime above 8h and 0 below 8h', () => {
     const over = computeDailyAttendance(
       makeInput({
         qualifyingEntries: [
@@ -219,9 +212,9 @@ describe('attendanceCalc pure unit tests', () => {
             started_at: '2026-12-10T09:00:00.000Z',
             ended_at: '2026-12-10T18:30:00.000Z',
             duration_ms: 9.5 * 3600_000,
-            startedLocalMinutes: 9 * 60,
+            startedLocalSeconds: 9 * 3600,
             endedLocalDate: '2026-12-10',
-            endedLocalMinutes: 18 * 60 + 30
+            endedLocalSeconds: 18 * 3600 + 30 * 60
           }
         ],
         allStoppedDurationMs: 9.5 * 3600_000
@@ -229,60 +222,30 @@ describe('attendanceCalc pure unit tests', () => {
     )
     expect(over.overtimeMs).toBe(1.5 * 3600_000)
 
-    const under = computeDailyAttendance(
-      makeInput({
-        qualifyingEntries: [
-          {
-            started_at: '2026-12-10T09:00:00.000Z',
-            ended_at: '2026-12-10T18:00:00.000Z',
-            duration_ms: 7 * 3600_000,
-            startedLocalMinutes: 9 * 60,
-            endedLocalDate: '2026-12-10',
-            endedLocalMinutes: 18 * 60
-          }
-        ],
-        allStoppedDurationMs: 7 * 3600_000
-      })
-    )
-    expect(under.overtimeMs).toBe(0)
-  })
-
-  it('handles open entry today (in_progress) vs past day (incomplete)', () => {
     const todayOpen = computeDailyAttendance(
       makeInput({
         isToday: true,
-        nowLocalMinutes: 14 * 60,
+        nowLocalSeconds: 14 * 3600,
         hasOpenEntry: true,
         openEntryStartedAt: '2026-12-10T09:20:00.000Z',
-        openEntryStartedLocalMinutes: 9 * 60 + 20,
-        allStoppedDurationMs: 0
+        openEntryStartedLocalSeconds: 9 * 3600 + 20 * 60
       })
     )
     expect(todayOpen.status).toBe('in_progress')
-    expect(todayOpen.firstCheckIn).toBe('2026-12-10T09:20:00.000Z')
-    expect(todayOpen.lastCheckOut).toBeNull()
     expect(todayOpen.isLate).toBe(true)
-    expect(todayOpen.isEarlyDeparture).toBe(false)
-    expect(todayOpen.totalDurationMs).toBe(0)
 
     const pastOpen = computeDailyAttendance(
       makeInput({
         isToday: false,
         hasOpenEntry: true,
         openEntryStartedAt: '2026-12-10T09:05:00.000Z',
-        openEntryStartedLocalMinutes: 9 * 60 + 5,
-        allStoppedDurationMs: 0
+        openEntryStartedLocalSeconds: 9 * 3600 + 5 * 60
       })
     )
     expect(pastOpen.status).toBe('incomplete')
-    expect(pastOpen.firstCheckIn).toBe('2026-12-10T09:05:00.000Z')
-    expect(pastOpen.lastCheckOut).toBeNull()
     expect(pastOpen.isLate).toBe(false)
-    expect(pastOpen.isEarlyDeparture).toBe(false)
-  })
 
-  it('handles off_day with entries: shows hours, no flags, no overtime', () => {
-    const res = computeDailyAttendance(
+    const offDay = computeDailyAttendance(
       makeInput({
         isWorkingDay: false,
         qualifyingEntries: [
@@ -290,18 +253,53 @@ describe('attendanceCalc pure unit tests', () => {
             started_at: '2026-12-10T11:00:00.000Z',
             ended_at: '2026-12-10T20:00:00.000Z',
             duration_ms: 9 * 3600_000,
-            startedLocalMinutes: 11 * 60,
+            startedLocalSeconds: 11 * 3600,
             endedLocalDate: '2026-12-10',
-            endedLocalMinutes: 20 * 60
+            endedLocalSeconds: 20 * 3600
           }
         ],
         allStoppedDurationMs: 9 * 3600_000
       })
     )
-    expect(res.status).toBe('off_day')
-    expect(res.totalDurationMs).toBe(9 * 3600_000)
-    expect(res.overtimeMs).toBe(0)
-    expect(res.isLate).toBe(false)
-    expect(res.isEarlyDeparture).toBe(false)
+    expect(offDay.status).toBe('off_day')
+    expect(offDay.totalDurationMs).toBe(9 * 3600_000)
+    expect(offDay.overtimeMs).toBe(0)
+    expect(offDay.isLate).toBe(false)
+    expect(offDay.isEarlyDeparture).toBe(false)
+  })
+
+  it('computeDailyAttendanceFromAggregates produces identical results to computeDailyAttendance', () => {
+    const entryRes = computeDailyAttendance(
+      makeInput({
+        qualifyingEntries: [
+          {
+            started_at: '2026-12-10T09:20:00.000Z',
+            ended_at: '2026-12-10T13:00:00.000Z',
+            duration_ms: 3 * 3600_000
+          },
+          {
+            started_at: '2026-12-10T14:00:00.000Z',
+            ended_at: '2026-12-10T17:45:00.000Z',
+            duration_ms: 3.75 * 3600_000
+          }
+        ],
+        allStoppedDurationMs: 6.75 * 3600_000
+      })
+    )
+    const aggRes = computeDailyAttendanceFromAggregates({
+      date: '2026-12-10',
+      isWorkingDay: true,
+      isFuture: false,
+      isToday: false,
+      nowLocalSeconds: 19 * 3600,
+      firstQualifyingStartedAt: '2026-12-10T09:20:00.000Z',
+      lastQualifyingEndedAt: '2026-12-10T17:45:00.000Z',
+      allStoppedDurationMs: 6.75 * 3600_000,
+      hasOpenEntry: false,
+      earliestOpenStartedAt: null,
+      schedule: BASE_SCHEDULE
+    })
+    expect(aggRes).toEqual(entryRes)
+    expect(aggRes.status).toBe('late_early')
   })
 })

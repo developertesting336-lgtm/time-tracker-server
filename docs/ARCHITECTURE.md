@@ -475,3 +475,98 @@ Admins (`super_admin`, `admin`) manage projects from the Admin **Projects** tab 
 - Older screens still display raw Electron IPC error prefixes where `getIpcErrorMessage` has not yet been adopted.
 - Project-scope SQL is duplicated between `scopeService.ts` and `projectsAdminService.ts`.
 - Open entries (`running`/`paused`) that started *before* the selected `from` date are not counted in `open_entries_count` for that date range because the query filters on `started_at`.
+
+---
+
+## 10. Attendance Management
+
+Attendance Management derives daily/monthly attendance, overtime, and missing-attendance alerts directly from synced `time_entries` and a configurable singleton work schedule (no separate login/logout events).
+
+### 1. Core Attendance Rules
+
+- **Local day attribution:** A time entry belongs to the calendar date of its `started_at` in `schedule.timezone`. Entries are never split across midnight.
+- **Qualifying entry:** A synced `stopped` entry (`ended_at IS NOT NULL`) with `duration_ms >= min_entry_seconds * 1000`.
+- **First check-in:** Start timestamp (`started_at`) of the earliest qualifying stopped entry or open (`running`/`paused`) entry on that local day.
+- **Last check-out:** End timestamp (`ended_at`) of the latest qualifying stopped entry on that local day (`null` if none).
+- **Total hours:** Sum of `duration_ms` across **all** `stopped` entries on that local day (not `last_check_out - first_check_in`).
+- **Open timers:** An active/paused entry counts as checked in (`first_check_in` is populated and `has_open_entry = true`), but its hours are not added to `total_duration_ms` until it stops and syncs.
+
+### 2. Definitions & Statuses
+
+- **Late (`is_late`):** Evaluated on working days only when `first_check_in` is strictly after `start_time + grace_minutes` (compared in seconds since midnight in `schedule.timezone`).
+- **Early departure (`is_early_departure`):** Evaluated on working days only when `last_check_out` is strictly before `end_time` (no grace period). Not evaluated while a timer is open (`has_open_entry = true`) or for `today` before `end_time`.
+- **Overtime (`overtime_ms`):** `max(0, total_duration_ms - standard_daily_minutes * 60_000)` on working days; always `0` on off days.
+- **Off-day hours:** Tracked `total_duration_ms` on non-working days is aggregated in `off_day_ms` in monthly reports, with status `off_day`.
+- **Statuses (`AttendanceStatus`):** `present`, `late`, `early_departure`, `late_early`, `absent`, `not_checked_in`, `in_progress`, `incomplete`, `off_day`, `future`.
+
+### 3. Data Model (Migration `v15`)
+
+- **`attendance_schedules` (server migration `v15` in `server/src/migrations/index.ts`):**
+  - Singleton row enforced by `id INT PRIMARY KEY DEFAULT 1 CHECK (id = 1)`.
+  - Columns & `CHECK` constraints:
+    - `start_time TIME NOT NULL DEFAULT '09:00'` and `end_time TIME NOT NULL DEFAULT '18:00'` with `CHECK (start_time < end_time)`
+    - `grace_minutes INT NOT NULL DEFAULT 15 CHECK (grace_minutes >= 0 AND grace_minutes <= 120)`
+    - `working_days SMALLINT[] NOT NULL DEFAULT '{1,2,3,4,5}' CHECK (cardinality(working_days) BETWEEN 1 AND 7 AND working_days <@ ARRAY[1,2,3,4,5,6,7]::smallint[])` (ISO weekdays `1`–`7`, Monday–Sunday)
+    - `timezone TEXT NOT NULL DEFAULT 'Asia/Kolkata'` (updated from `'UTC'` in migration `v16`, which also updates the untouched default row `id = 1` where `timezone = 'UTC' AND updated_by IS NULL`)
+    - `standard_daily_minutes INT NOT NULL DEFAULT 480 CHECK (standard_daily_minutes >= 30 AND standard_daily_minutes <= 1440)`
+    - `min_entry_seconds INT NOT NULL DEFAULT 60 CHECK (min_entry_seconds >= 0 AND min_entry_seconds <= 3600)`
+    - `updated_by UUID REFERENCES users(id) ON DELETE SET NULL`
+    - `updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()`
+  - Seeded with `INSERT INTO attendance_schedules (id) VALUES (1) ON CONFLICT (id) DO NOTHING`.
+  - Row-Level Security (`ENABLE ROW LEVEL SECURITY`) with `REVOKE ALL` from `anon` and `authenticated`.
+- **Existing tables unchanged:** No columns or constraints were added to `time_entries` or `users`.
+
+### 4. Endpoints (`server/src/routes/attendanceRoutes.ts`)
+
+All attendance endpoints require `requireAuth` + `requireRole('super_admin', 'admin')` explicitly (`manager` and `user` receive `403` for viewing/editing attendance) and return `503` when running with the in-memory DB fallback.
+
+| Endpoint | Roles | Request / Query Params & Limits | Response Shape |
+| :--- | :--- | :--- | :--- |
+| `GET /api/attendance/schedule` | `super_admin`, `admin` | — | `{ schedule }` |
+| `PUT /api/attendance/schedule` | `super_admin`, `admin` | Body (`UpdateAttendanceScheduleSchema`): `start_time`, `end_time`, `grace_minutes`, `working_days`, `timezone`, `standard_daily_minutes`, `min_entry_seconds` | `{ schedule }` |
+| `GET /api/attendance/daily` | `super_admin`, `admin` | `date` (`YYYY-MM-DD`, defaults to today in schedule tz), `status`, `q`, `limit` (`1`–`100`, default `10`), `offset` (`>= 0`); 1 day/request, `2000` tracked-users cap | `{ date, schedule, summary, total, limit, offset, items }` |
+| `GET /api/attendance/monthly` | `super_admin`, `admin` | `month` (`YYYY-MM`, defaults to current month in schedule tz), `q`, `limit` (`1`–`100`, default `10`), `offset` (`>= 0`); 1 month/request | `{ month, from, to, schedule, total, limit, offset, items }` |
+| `GET /api/attendance/alerts` | `super_admin`, `admin` | `date` (`YYYY-MM-DD`, defaults to today in schedule tz), `limit` (`1`–`100`, default `10`), `offset` (`>= 0`); `2000` tracked-users cap | `{ date, count, total, limit, offset, items }` |
+| `GET /api/attendance/alerts/summary` | `super_admin`, `admin` | `date` (`YYYY-MM-DD`, defaults to today in schedule tz); `2000` tracked-users cap | `{ date, count }` |
+
+### 5. Scope & Search Rules (`server/src/services/attendanceService.ts`)
+
+- **Tracked users:** All active users (`is_active = true`, `status = 'active'`) across all roles (`super_admin`, `admin`, `manager`, and `user`/employee) whose local creation date in `schedule.timezone` is on or before the target date (or last day of the target month). No role is excluded from attendance tracking.
+- **Assigned-scope admins:** Admins with `scope_mode = 'assigned'` are restricted via `appendAssignedUserScopeCondition` (`server/src/services/scopeService.ts`) so they only see users assigned to them (`users.admin_id = viewer`). `super_admin` and `scope_mode = 'all'` admins see all tracked users.
+- **Search (`q`):** Case-insensitive substring match against `name` and `email` using `escapeLikePattern`.
+
+### 6. Missing-Attendance Alerts
+
+- **On-demand computation:** Alerts are computed dynamically from the daily report helper on request (no background cron/job, since Render free tier instances sleep when idle).
+- **Alert reasons (`AttendanceAlertReason`, working days only):**
+  - `not_checked_in`: Raised for `today` once local time in `schedule.timezone` is past `start_time + grace_minutes` and the user has no qualifying entry and no open entry.
+  - `absent`: Raised for past working days (or `today` after `end_time`) when status is `absent`.
+  - `incomplete`: Raised for past working days when an open entry was left unstopped.
+- **Badge count:** The desktop UI polls `GET /api/attendance/alerts/summary` (with no `date`, always today) on tab open, throttled window `focus` (`60s`), and manual refresh.
+
+### 7. Desktop Main, Preload & Renderer
+
+- **Main (`time-tracker/src/main/services/attendanceService.ts`, `index.ts`):**
+  - Exposes IPC channels `attendance:getSchedule`, `attendance:updateSchedule`, `attendance:daily`, `attendance:monthly`, `attendance:alerts`, and `attendance:alertsSummary`.
+  - Every handler enforces `assertAttendanceRole(getAuthStatus(), ['super_admin', 'admin'])` and validates arguments (`attendance:updateSchedule` also validates `HH:MM` format and `start_time < end_time`).
+- **Preload (`time-tracker/src/preload/index.ts` & `index.d.ts`):** Exposed under `window.api.attendance`.
+- **Renderer (`time-tracker/src/renderer/src/pages/dashboard/AttendanceView.tsx`, `App.tsx`):**
+  - Added as an `"Attendance"` admin sub-tab in `App.tsx` visible to `admin` and `super_admin` only (hidden from `manager`).
+  - Contains 4 sub-tabs: **Daily**, **Monthly**, **Alerts**, and **Schedule**, plus a header timezone indicator, today-only alerts count badge, and manual Refresh button.
+  - Uses `getIpcErrorMessage` (`time-tracker/src/shared/ipcErrorUtils.ts`) for inline errors and `time-tracker/src/shared/attendanceFormat.ts` to format all check-in/check-out times in `schedule.timezone` (with `"First check-in"` / `"Last check-out"` labels), durations (`"7h 05m"`, `"<1m"`), and status badges.
+
+### 8. Test Files Added
+
+- **Server (`server/test/`):** `attendanceScheduleRoutes.test.ts`, `attendanceCalcUnit.test.ts`, `attendanceDailyRoutes.test.ts`, `attendanceMonthlyRoutes.test.ts`, `attendanceAlertsRoutes.test.ts`.
+- **Desktop (`time-tracker/test/`):** `attendanceServiceUnit.test.ts`, `attendanceFormatUnit.test.ts`.
+
+### 9. Known Limitations
+
+- Unsynced local entries on employee devices are not included in server attendance reports.
+- Updating the work schedule recalculates historical reports retroactively (no schedule version history).
+- No company holiday calendar or leave/PTO tracking.
+- One global schedule and one global timezone for the entire organization (no per-employee schedules).
+- Alerts cover one day at a time.
+- Deactivated users (`is_active = false`) disappear from past attendance reports.
+- A user created later on the same local day can be flagged as `not_checked_in` / `absent` for that day.
+- Overnight shifts are unsupported (`start_time` must be earlier than `end_time`).

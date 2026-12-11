@@ -3,6 +3,8 @@
 
 import { getPool } from '../db.js'
 import type { UserRole } from '../types.js'
+import { isValidTimeZone } from '../utils/timezone.js'
+export { isValidTimeZone }
 
 const MAX_RANGE_MS = 366 * 24 * 60 * 60 * 1000
 const DATE_ONLY_REGEX = /^\d{4}-\d{2}-\d{2}$/
@@ -18,9 +20,6 @@ export interface ReportFilter {
   limit: number
   offset: number
 }
-
-import { isValidTimeZone } from '../utils/timezone.js'
-export { isValidTimeZone }
 
 function zonedWallTimeToUtc(
   year: number,
