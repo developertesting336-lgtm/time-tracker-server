@@ -42,7 +42,6 @@ export interface ActivityScoreInput {
   activeMs: number
   mouseEvents: number
   keyEvents: number
-  scrollEvents: number
   hasInputData: boolean
 }
 
@@ -58,7 +57,7 @@ export function computeInformationalActivityScore(input: ActivityScoreInput): nu
   if (minutes <= 0) return null
   const weightedEvents =
     Math.max(0, input.mouseEvents) * ACTIVITY_MOUSE_WEIGHT +
-    (Math.max(0, input.keyEvents) + Math.max(0, input.scrollEvents)) * ACTIVITY_INPUT_WEIGHT
+    Math.max(0, input.keyEvents) * ACTIVITY_INPUT_WEIGHT
   const eventsPerMin = weightedEvents / minutes
   const rawScore = (eventsPerMin / ACTIVITY_TARGET_EVENTS_PER_MIN) * 100
   return Math.max(0, Math.min(100, Math.round(rawScore)))
@@ -393,9 +392,8 @@ export async function getAnalyticsProductivity(input: {
     total_duration_ms: string | number
     entries_count: string | number
     active_days: string | number
-    mouse_events: string | number
-    key_events: string | number
-    scroll_events: string | number
+    click_count: string | number
+    key_count: string | number
     input_bucket_count: string | number
   }>(
     `WITH te AS (
@@ -414,9 +412,8 @@ export async function getAnalyticsProductivity(input: {
      ib AS (
        SELECT
          b.user_id,
-         COALESCE(SUM(b.mouse_events), 0)::bigint AS mouse_events,
-         COALESCE(SUM(b.key_events), 0)::bigint AS key_events,
-         COALESCE(SUM(b.scroll_events), 0)::bigint AS scroll_events,
+         COALESCE(SUM(b.click_count), 0)::bigint AS click_count,
+         COALESCE(SUM(b.key_count), 0)::bigint AS key_count,
          COUNT(*)::int AS input_bucket_count
        FROM input_buckets b
        WHERE b.bucket_start >= $${pFrom}
@@ -431,9 +428,8 @@ export async function getAnalyticsProductivity(input: {
        COALESCE(te.total_duration_ms, 0)::bigint AS total_duration_ms,
        COALESCE(te.entries_count, 0)::int AS entries_count,
        COALESCE(te.active_days, 0)::int AS active_days,
-       COALESCE(ib.mouse_events, 0)::bigint AS mouse_events,
-       COALESCE(ib.key_events, 0)::bigint AS key_events,
-       COALESCE(ib.scroll_events, 0)::bigint AS scroll_events,
+       COALESCE(ib.click_count, 0)::bigint AS click_count,
+       COALESCE(ib.key_count, 0)::bigint AS key_count,
        COALESCE(ib.input_bucket_count, 0)::int AS input_bucket_count
      FROM users u
      LEFT JOIN te ON te.user_id = u.id
@@ -465,9 +461,8 @@ export async function getAnalyticsProductivity(input: {
     const hasInputData = Number(r.input_bucket_count) > 0
     const activityScore = computeInformationalActivityScore({
       activeMs: totalDurationMs,
-      mouseEvents: Number(r.mouse_events),
-      keyEvents: Number(r.key_events),
-      scrollEvents: Number(r.scroll_events),
+      mouseEvents: Number(r.click_count),
+      keyEvents: Number(r.key_count),
       hasInputData
     })
     const ot = computeOvertimeFromDailyRows(
@@ -571,9 +566,8 @@ export async function getAnalyticsCompare(input: {
     user_email: string
     created_local_date?: string | null
     total_duration_ms: string | number
-    mouse_events: string | number
-    key_events: string | number
-    scroll_events: string | number
+    click_count: string | number
+    key_count: string | number
     input_bucket_count: string | number
   }>(
     `WITH te AS (
@@ -589,9 +583,8 @@ export async function getAnalyticsCompare(input: {
      ib AS (
        SELECT
          b.user_id,
-         COALESCE(SUM(b.mouse_events), 0)::bigint AS mouse_events,
-         COALESCE(SUM(b.key_events), 0)::bigint AS key_events,
-         COALESCE(SUM(b.scroll_events), 0)::bigint AS scroll_events,
+         COALESCE(SUM(b.click_count), 0)::bigint AS click_count,
+         COALESCE(SUM(b.key_count), 0)::bigint AS key_count,
          COUNT(*)::int AS input_bucket_count
        FROM input_buckets b
        WHERE b.user_id = ANY($1::uuid[])
@@ -605,9 +598,8 @@ export async function getAnalyticsCompare(input: {
        u.email AS user_email,
        (u.created_at AT TIME ZONE $${pTz})::date::text AS created_local_date,
        COALESCE(te.total_duration_ms, 0)::bigint AS total_duration_ms,
-       COALESCE(ib.mouse_events, 0)::bigint AS mouse_events,
-       COALESCE(ib.key_events, 0)::bigint AS key_events,
-       COALESCE(ib.scroll_events, 0)::bigint AS scroll_events,
+       COALESCE(ib.click_count, 0)::bigint AS click_count,
+       COALESCE(ib.key_count, 0)::bigint AS key_count,
        COALESCE(ib.input_bucket_count, 0)::int AS input_bucket_count
      FROM users u
      LEFT JOIN te ON te.user_id = u.id
@@ -633,9 +625,8 @@ export async function getAnalyticsCompare(input: {
     const hasInputData = Number(r.input_bucket_count) > 0
     const activityScore = computeInformationalActivityScore({
       activeMs: totalDurationMs,
-      mouseEvents: Number(r.mouse_events),
-      keyEvents: Number(r.key_events),
-      scrollEvents: Number(r.scroll_events),
+      mouseEvents: Number(r.click_count),
+      keyEvents: Number(r.key_count),
       hasInputData
     })
     const ot = computeOvertimeFromDailyRows(
@@ -1060,16 +1051,14 @@ export async function getAnalyticsWeekly(input: {
 
   const ibRes = await pool.query<{
     week_start: string
-    mouse_events: string | number
-    key_events: string | number
-    scroll_events: string | number
+    click_count: string | number
+    key_count: string | number
     input_bucket_count: string | number
   }>(
     `SELECT
        TO_CHAR(DATE_TRUNC('week', (b.bucket_start AT TIME ZONE $${pTz})::date)::date, 'YYYY-MM-DD') AS week_start,
-       COALESCE(SUM(b.mouse_events), 0)::bigint AS mouse_events,
-       COALESCE(SUM(b.key_events), 0)::bigint AS key_events,
-       COALESCE(SUM(b.scroll_events), 0)::bigint AS scroll_events,
+       COALESCE(SUM(b.click_count), 0)::bigint AS click_count,
+       COALESCE(SUM(b.key_count), 0)::bigint AS key_count,
        COUNT(*)::int AS input_bucket_count
      FROM input_buckets b
      INNER JOIN users u ON u.id = b.user_id
@@ -1108,9 +1097,8 @@ export async function getAnalyticsWeekly(input: {
     const hasInputData = Number(ib?.input_bucket_count ?? 0) > 0
     const activityScore = computeInformationalActivityScore({
       activeMs: inputUsersDurationMs,
-      mouseEvents: Number(ib?.mouse_events ?? 0),
-      keyEvents: Number(ib?.key_events ?? 0),
-      scrollEvents: Number(ib?.scroll_events ?? 0),
+      mouseEvents: Number(ib?.click_count ?? 0),
+      keyEvents: Number(ib?.key_count ?? 0),
       hasInputData
     })
 

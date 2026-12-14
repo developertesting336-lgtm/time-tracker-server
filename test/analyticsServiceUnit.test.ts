@@ -1,3 +1,5 @@
+import fs from 'node:fs'
+import path from 'node:path'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 const mockQuery = vi.fn()
@@ -59,7 +61,6 @@ describe('analyticsService unit', () => {
           activeMs: 3600_000,
           mouseEvents: 100,
           keyEvents: 100,
-          scrollEvents: 50,
           hasInputData: false
         })
       ).toBeNull()
@@ -69,34 +70,31 @@ describe('analyticsService unit', () => {
           activeMs: 0,
           mouseEvents: 100,
           keyEvents: 100,
-          scrollEvents: 50,
           hasInputData: true
         })
       ).toBeNull()
     })
 
     it('computes weighted score and caps at 100', () => {
-      // 1 min: (30 * 0.6 + (30 + 0) * 0.4) / 1 = 18 + 12 = 30 -> 100
+      // 1 min: (30 * 0.6 + 30 * 0.4) / 1 = 18 + 12 = 30 -> (30 / 30) * 100 = 100
       expect(
         computeInformationalActivityScore({
           activeMs: 60_000,
           mouseEvents: 30,
           keyEvents: 30,
-          scrollEvents: 0,
           hasInputData: true
         })
       ).toBe(100)
 
-      // 2 min: (30 * 0.6 + 30 * 0.4) / 2 = 15/min -> 50
+      // 2 min: (30 * 0.6 + 20 * 0.4) / 2 = (18 + 8) / 2 = 13/min -> round((13 / 30) * 100) = 43
       expect(
         computeInformationalActivityScore({
           activeMs: 120_000,
           mouseEvents: 30,
           keyEvents: 20,
-          scrollEvents: 10,
           hasInputData: true
         })
-      ).toBe(50)
+      ).toBe(43)
     })
 
     it('excludes null activity_score from summary.avg_activity_score', async () => {
@@ -111,9 +109,8 @@ describe('analyticsService unit', () => {
               total_duration_ms: 120_000,
               entries_count: 1,
               active_days: 1,
-              mouse_events: 30,
-              key_events: 30,
-              scroll_events: 0,
+              click_count: 30,
+              key_count: 30,
               input_bucket_count: 2
             },
             {
@@ -123,9 +120,8 @@ describe('analyticsService unit', () => {
               total_duration_ms: 120_000,
               entries_count: 1,
               active_days: 1,
-              mouse_events: 0,
-              key_events: 0,
-              scroll_events: 0,
+              click_count: 0,
+              key_count: 0,
               input_bucket_count: 0
             }
           ]
@@ -704,9 +700,8 @@ describe('analyticsService unit', () => {
           rows: [
             {
               week_start: '2026-04-06',
-              mouse_events: 30,
-              key_events: 30,
-              scroll_events: 0,
+              click_count: 30,
+              key_count: 30,
               input_bucket_count: 1
             }
           ]
@@ -726,14 +721,12 @@ describe('analyticsService unit', () => {
         activeMs: 60_000,
         mouseEvents: 30,
         keyEvents: 30,
-        scrollEvents: 0,
         hasInputData: true
       })
       const dilutedScore = computeInformationalActivityScore({
         activeMs: 600_000,
         mouseEvents: 30,
         keyEvents: 30,
-        scrollEvents: 0,
         hasInputData: true
       })
 
@@ -778,6 +771,46 @@ describe('analyticsService unit', () => {
         offset: 0
       })
       expect(weeklyNoInput.weeks[0].activity_score).toBeNull()
+    })
+
+    it('only references valid input_buckets columns from migration v4 in analyticsService.ts SQL', () => {
+      const migrationsSrc = fs.readFileSync(
+        path.resolve(__dirname, '../src/migrations/index.ts'),
+        'utf8'
+      )
+      const tableMatch = migrationsSrc.match(
+        /CREATE TABLE IF NOT EXISTS input_buckets\s*\(([\s\S]*?)\);/
+      )
+      expect(tableMatch).not.toBeNull()
+      const columnLines = tableMatch![1]
+        .split('\n')
+        .map((l) => l.trim())
+        .filter((l) => l.length > 0 && !l.startsWith('PRIMARY KEY'))
+      const validColumns = new Set(columnLines.map((l) => l.split(/\s+/)[0]))
+      expect(validColumns).toEqual(
+        new Set([
+          'entry_id',
+          'bucket_start',
+          'user_id',
+          'key_count',
+          'click_count',
+          'mouse_active_seconds',
+          'created_at',
+          'updated_at'
+        ])
+      )
+
+      const serviceSrc = fs.readFileSync(
+        path.resolve(__dirname, '../src/services/analyticsService.ts'),
+        'utf8'
+      )
+      expect(serviceSrc).not.toMatch(/\b(mouse_events|key_events|scroll_events)\b/)
+
+      const bRefs = Array.from(serviceSrc.matchAll(/\bb\.([a-z_]+)\b/g)).map((m) => m[1])
+      expect(bRefs.length).toBeGreaterThan(0)
+      for (const col of bRefs) {
+        expect(validColumns.has(col)).toBe(true)
+      }
     })
   })
 })
