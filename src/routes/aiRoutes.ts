@@ -1,0 +1,84 @@
+// server/src/routes/aiRoutes.ts
+// AI-powered management summary endpoints (/api/ai/*).
+
+import { Router, Request, Response } from 'express'
+import rateLimit, { ipKeyGenerator } from 'express-rate-limit'
+import { z } from 'zod'
+import { isUsingMemoryFallback } from '../db.js'
+import { AuthenticatedRequest, requireAuth, requireRole } from '../middleware/auth.js'
+import {
+  AiSummaryServiceError,
+  generateAiDailySummary
+} from '../services/aiDailySummaryService.js'
+import { AiProviderError } from '../services/aiProvider.js'
+import { canAccessUserInAssignedScope } from '../services/scopeService.js'
+
+export const aiRouter = Router()
+
+const DailySummaryBodySchema = z.object({
+  user_id: z.string().uuid('Invalid user_id'),
+  date: z.string().trim().min(1, 'date is required')
+})
+
+const aiDailySummaryLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 15,
+  standardHeaders: true,
+  legacyHeaders: false,
+  keyGenerator: (req: Request): string => {
+    const authReq = req as AuthenticatedRequest
+    return authReq.user?.id || ipKeyGenerator(req.ip || 'unknown')
+  },
+  message: { error: 'Too many AI summary requests, please try again shortly' }
+})
+
+aiRouter.post(
+  '/ai/daily-summary',
+  requireAuth,
+  requireRole('super_admin', 'admin'),
+  aiDailySummaryLimiter,
+  async (req: AuthenticatedRequest, res: Response): Promise<void> => {
+    if (isUsingMemoryFallback()) {
+      res.status(503).json({ error: 'AI daily summary requires PostgreSQL' })
+      return
+    }
+
+    const parsed = DailySummaryBodySchema.safeParse(req.body)
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid request body' })
+      return
+    }
+
+    const scopeMode = req.user!.scope_mode ?? 'all'
+    const allowed = await canAccessUserInAssignedScope(
+      req.user!.id,
+      req.user!.role,
+      parsed.data.user_id,
+      scopeMode
+    )
+    if (!allowed) {
+      res.status(403).json({ error: 'Forbidden: user is outside your admin scope' })
+      return
+    }
+
+    try {
+      const result = await generateAiDailySummary({
+        viewerRole: req.user!.role,
+        viewerScopeMode: scopeMode,
+        targetUserId: parsed.data.user_id,
+        date: parsed.data.date
+      })
+      res.json(result)
+    } catch (err) {
+      if (err instanceof AiSummaryServiceError || err instanceof AiProviderError) {
+        res.status(err.status).json({ error: err.message })
+        return
+      }
+      console.error(
+        '[aiRoutes] POST /ai/daily-summary error:',
+        err instanceof Error ? err.message : String(err)
+      )
+      res.status(500).json({ error: 'Failed to generate AI daily summary' })
+    }
+  }
+)
