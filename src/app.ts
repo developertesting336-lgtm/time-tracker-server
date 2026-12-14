@@ -12,6 +12,7 @@ import { entriesRouter } from './routes/entriesRoutes.js'
 import { projectsRouter } from './routes/projectsRoutes.js'
 import { projectsAdminRouter } from './routes/projectsAdminRoutes.js'
 import { attendanceRouter } from './routes/attendanceRoutes.js'
+import { analyticsRouter } from './routes/analyticsRoutes.js'
 import { usersRouter } from './routes/usersRoutes.js'
 import { tasksRouter } from './routes/tasksRoutes.js'
 import { screenshotsRouter } from './routes/screenshotsRoutes.js'
@@ -65,6 +66,7 @@ export function createApp(): Express {
   app.use('/api', projectsRouter)
   app.use('/api', screenshotsRouter)
   app.use('/api', attendanceRouter)
+  app.use('/api', analyticsRouter)
   app.use('/api', tasksRouter)
   app.use('/api', usersRouter)
   if (isSuperAdminEnabled()) {
