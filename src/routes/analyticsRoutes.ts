@@ -18,7 +18,9 @@ import {
   MAX_COMPARE_USERS
 } from '../services/analyticsService.js'
 import { getAnalyticsAnomalies } from '../services/analyticsAnomalyService.js'
+import { getManagementReport } from '../services/managementReportService.js'
 import { canAccessUserInAssignedScope } from '../services/scopeService.js'
+import { ManagementReportQuerySchema } from '../types.js'
 
 export const analyticsRouter = Router()
 
@@ -369,6 +371,36 @@ analyticsRouter.get(
       )
     } catch (err) {
       handleError(res, 'GET /analytics/anomalies', err)
+    }
+  }
+)
+
+analyticsRouter.get(
+  '/analytics/management-report',
+  requireAuth,
+  requireRole('super_admin', 'admin'),
+  async (req: AuthenticatedRequest, res: Response): Promise<void> => {
+    if (isUsingMemoryFallback()) {
+      res.status(503).json({ error: 'Analytics requires PostgreSQL' })
+      return
+    }
+    const parsed = ManagementReportQuerySchema.safeParse(req.query)
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid query parameters' })
+      return
+    }
+    try {
+      res.json(
+        await getManagementReport({
+          viewerId: req.user!.id,
+          viewerRole: req.user!.role,
+          viewerScopeMode: req.user!.scope_mode ?? 'all',
+          from: parsed.data.from,
+          to: parsed.data.to
+        })
+      )
+    } catch (err) {
+      handleError(res, 'GET /analytics/management-report', err)
     }
   }
 )

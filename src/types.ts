@@ -348,6 +348,12 @@ export const NlPlanSchema = z
   .strict()
 export type NlPlan = z.infer<typeof NlPlanSchema>
 
+export const ManagementReportQuerySchema = z.object({
+  from: z.string().trim().optional(),
+  to: z.string().trim().optional()
+})
+export type ManagementReportQuery = z.infer<typeof ManagementReportQuerySchema>
+
 export interface UserRecord {
   id: string
   email: string
