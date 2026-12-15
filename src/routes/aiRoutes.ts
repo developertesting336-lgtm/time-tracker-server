@@ -14,8 +14,17 @@ import {
   AiSummaryServiceError,
   generateAiDailySummary
 } from '../services/aiDailySummaryService.js'
+import {
+  AiAnomalyExplainError,
+  explainAnomaly
+} from '../services/aiAnomalyExplainService.js'
+import {
+  NlAnalyticsError,
+  queryNlAnalytics
+} from '../services/nlAnalyticsService.js'
 import { AiProviderError } from '../services/aiProvider.js'
 import { canAccessUserInAssignedScope } from '../services/scopeService.js'
+import { ExplainAnomalyBodySchema, NlAnalyticsQuestionBodySchema } from '../types.js'
 
 export const aiRouter = Router()
 
@@ -114,6 +123,90 @@ aiRouter.post(
         err instanceof Error ? err.message : String(err)
       )
       res.status(500).json({ error: 'Failed to classify applications' })
+    }
+  }
+)
+
+aiRouter.post(
+  '/ai/anomalies/explain',
+  requireAuth,
+  requireRole('super_admin', 'admin'),
+  aiDailySummaryLimiter,
+  async (req: AuthenticatedRequest, res: Response): Promise<void> => {
+    if (isUsingMemoryFallback()) {
+      res.status(503).json({ error: 'Anomaly explanation requires PostgreSQL' })
+      return
+    }
+    const parsed = ExplainAnomalyBodySchema.safeParse(req.body)
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid request body' })
+      return
+    }
+    const scopeMode = req.user!.scope_mode ?? 'all'
+    const allowed = await canAccessUserInAssignedScope(
+      req.user!.id,
+      req.user!.role,
+      parsed.data.user_id,
+      scopeMode
+    )
+    if (!allowed) {
+      res.status(403).json({ error: 'Forbidden: user is outside your admin scope' })
+      return
+    }
+    try {
+      const result = await explainAnomaly({
+        targetUserId: parsed.data.user_id,
+        date: parsed.data.date,
+        anomalyType: parsed.data.anomaly_type
+      })
+      res.json(result)
+    } catch (err) {
+      if (err instanceof AiAnomalyExplainError || err instanceof AiProviderError) {
+        res.status(err.status).json({ error: err.message })
+        return
+      }
+      console.error(
+        '[aiRoutes] POST /ai/anomalies/explain error:',
+        err instanceof Error ? err.message : String(err)
+      )
+      res.status(500).json({ error: 'Failed to explain anomaly' })
+    }
+  }
+)
+
+aiRouter.post(
+  '/ai/analytics/query',
+  requireAuth,
+  requireRole('super_admin', 'admin'),
+  aiDailySummaryLimiter,
+  async (req: AuthenticatedRequest, res: Response): Promise<void> => {
+    if (isUsingMemoryFallback()) {
+      res.status(503).json({ error: 'Natural language analytics requires PostgreSQL' })
+      return
+    }
+    const parsed = NlAnalyticsQuestionBodySchema.safeParse(req.body)
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid request body' })
+      return
+    }
+    try {
+      const result = await queryNlAnalytics({
+        viewerId: req.user!.id,
+        viewerRole: req.user!.role,
+        viewerScopeMode: req.user!.scope_mode ?? 'all',
+        question: parsed.data.question
+      })
+      res.json(result)
+    } catch (err) {
+      if (err instanceof NlAnalyticsError || err instanceof AiProviderError) {
+        res.status(err.status).json({ error: err.message })
+        return
+      }
+      console.error(
+        '[aiRoutes] POST /ai/analytics/query error:',
+        err instanceof Error ? err.message : String(err)
+      )
+      res.status(500).json({ error: 'Failed to process analytics question' })
     }
   }
 )

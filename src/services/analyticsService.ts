@@ -71,7 +71,7 @@ function isValidCalendarDate(yyyyMmDd: string): boolean {
   return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d
 }
 
-function addDays(yyyyMmDd: string, delta: number): string {
+export function addDays(yyyyMmDd: string, delta: number): string {
   const [y, m, d] = yyyyMmDd.split('-').map(Number)
   const dt = new Date(Date.UTC(y, m - 1, d + delta))
   return dt.toISOString().slice(0, 10)
@@ -101,7 +101,7 @@ function enumerateDays(from: string, to: string): string[] {
   return days
 }
 
-async function loadNormalizedSchedule(): Promise<{
+export async function loadNormalizedSchedule(): Promise<{
   schedule: AttendanceSchedule
   calcSchedule: AttendanceScheduleCalc
   nowLocal: { date: string; seconds: number }
@@ -124,7 +124,7 @@ async function loadNormalizedSchedule(): Promise<{
   return { schedule, calcSchedule, nowLocal }
 }
 
-function resolveAnalyticsRange(
+export function resolveAnalyticsRange(
   rawFrom: string | undefined,
   rawTo: string | undefined,
   timezone: string,
@@ -242,7 +242,7 @@ function computeOvertimeFromDailyRows(
   return { overtimeMs, overtimeDays, daysPresent, lateDays, absences }
 }
 
-function buildUserScopeAndSearch(
+export function buildUserScopeAndSearch(
   viewerId: string,
   viewerRole: UserRole,
   viewerScopeMode: AdminScopeMode,
