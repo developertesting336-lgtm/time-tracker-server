@@ -340,7 +340,7 @@ export async function generateAiDailySummary(input: {
       }))
     }
 
-    consumeDailyAiQuota()
+    consumeDailyAiQuota('daily_summary')
     const userPrompt = buildDailySummaryUserPrompt(dataBasis)
     const generated = await getAiProvider().generateText({
       systemPrompt: AI_DAILY_SUMMARY_SYSTEM_PROMPT,

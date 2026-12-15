@@ -6,7 +6,12 @@ import { z } from 'zod'
 import { isBrowserApp, normalizeAppName } from '../constants/browserApps.js'
 import { getPool } from '../db.js'
 import type { ActivityCategory, AdminScopeMode, UserRole } from '../types.js'
-import { AiProviderError, consumeDailyAiQuota, getAiProvider } from './aiProvider.js'
+import {
+  AiProviderError,
+  consumeDailyAiQuota,
+  extractJsonObject,
+  getAiProvider
+} from './aiProvider.js'
 import { recordAuditLog } from './auditService.js'
 import { appendAssignedUserScopeCondition } from './scopeService.js'
 
@@ -95,13 +100,6 @@ const AI_APP_CLASSIFICATION_SYSTEM_PROMPT = [
   'Return ONLY valid JSON matching: {"items":[{"app":"<exact input string>","category":"productive|neutral|unproductive|unclassified","confidence":0.0..1.0}]}.'
 ].join('\n')
 
-function extractJsonObject(rawText: string): unknown {
-  const trimmed = rawText.trim()
-  const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i)
-  const candidate = fenced ? fenced[1].trim() : trimmed
-  return JSON.parse(candidate)
-}
-
 async function predictWithCacheAndDedupe(aiCandidates: string[]): Promise<{
   prediction: AiBatchPrediction
   cached: boolean
@@ -124,7 +122,7 @@ async function predictWithCacheAndDedupe(aiCandidates: string[]): Promise<{
 
   const candidateSet = new Set(aiCandidates)
   const workPromise = (async (): Promise<AiBatchPrediction> => {
-    consumeDailyAiQuota()
+    consumeDailyAiQuota('classification')
     const userPrompt = `Classify the following untrusted application process names:\n${JSON.stringify({ apps: aiCandidates })}`
     const res = await getAiProvider().generateText({
       systemPrompt: AI_APP_CLASSIFICATION_SYSTEM_PROMPT,
