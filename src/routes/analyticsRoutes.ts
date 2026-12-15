@@ -17,6 +17,7 @@ import {
   MAX_ANALYTICS_LIMIT,
   MAX_COMPARE_USERS
 } from '../services/analyticsService.js'
+import { getAnalyticsAnomalies } from '../services/analyticsAnomalyService.js'
 import { canAccessUserInAssignedScope } from '../services/scopeService.js'
 
 export const analyticsRouter = Router()
@@ -335,6 +336,39 @@ analyticsRouter.get(
       )
     } catch (err) {
       handleError(res, 'GET /analytics/apps', err)
+    }
+  }
+)
+
+analyticsRouter.get(
+  '/analytics/anomalies',
+  requireAuth,
+  requireRole('super_admin', 'admin'),
+  async (req: AuthenticatedRequest, res: Response): Promise<void> => {
+    if (isUsingMemoryFallback()) {
+      res.status(503).json({ error: 'Analytics requires PostgreSQL' })
+      return
+    }
+    const parsed = BaseQuerySchema.safeParse(req.query)
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid query parameters' })
+      return
+    }
+    try {
+      res.json(
+        await getAnalyticsAnomalies({
+          viewerId: req.user!.id,
+          viewerRole: req.user!.role,
+          viewerScopeMode: req.user!.scope_mode ?? 'all',
+          from: parsed.data.from,
+          to: parsed.data.to,
+          q: parsed.data.q,
+          limit: parsed.data.limit,
+          offset: parsed.data.offset
+        })
+      )
+    } catch (err) {
+      handleError(res, 'GET /analytics/anomalies', err)
     }
   }
 )

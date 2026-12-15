@@ -278,6 +278,63 @@ export const UpsertActivityCategorySchema = z.object({
 
 export type UpsertActivityCategoryInput = z.infer<typeof UpsertActivityCategorySchema>
 
+export const AnomalyTypeSchema = z.enum([
+  'hours_spike',
+  'hours_drop',
+  'after_hours_burst',
+  'low_input_long_session',
+  'unproductive_spike'
+])
+export type AnomalyType = z.infer<typeof AnomalyTypeSchema>
+
+export const ExplainAnomalyBodySchema = z.object({
+  user_id: z.string().uuid('Invalid user_id'),
+  date: z.string().trim().regex(/^\d{4}-\d{2}-\d{2}$/, 'Invalid date (expected YYYY-MM-DD)'),
+  anomaly_type: AnomalyTypeSchema
+})
+export type ExplainAnomalyInput = z.infer<typeof ExplainAnomalyBodySchema>
+
+export const NlAnalyticsQuestionBodySchema = z.object({
+  question: z
+    .string()
+    .trim()
+    .min(1, 'Question is required')
+    .max(300, 'Question cannot exceed 300 characters')
+})
+
+export const NlIntentTypeSchema = z.enum([
+  'top_overtime',
+  'productivity_ranking',
+  'workload_overloaded',
+  'attendance_summary',
+  'app_categories',
+  'unsupported'
+])
+export type NlIntentType = z.infer<typeof NlIntentTypeSchema>
+
+export const NlPeriodSchema = z.enum([
+  'today',
+  'yesterday',
+  'this_week',
+  'last_week',
+  'this_month',
+  'last_month',
+  'last_7_days',
+  'last_30_days'
+])
+export type NlPeriod = z.infer<typeof NlPeriodSchema>
+
+export const NlIntentSchema = z
+  .object({
+    intent: NlIntentTypeSchema,
+    period: NlPeriodSchema.default('this_month'),
+    sort: z.enum(['desc', 'asc']).default('desc'),
+    limit: z.number().int().min(1).max(20).default(5),
+    q: z.string().trim().max(60).optional()
+  })
+  .strict()
+export type NlIntent = z.infer<typeof NlIntentSchema>
+
 export interface UserRecord {
   id: string
   email: string
