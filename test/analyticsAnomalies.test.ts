@@ -96,12 +96,14 @@ app.use('/api', aiRouter)
 const TARGET_USER_ID = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
 
 function buildBaselineEntries(opts: {
+  userId?: string
   activeDays: number
   baseMinutes: number
   jitterMinutes: number
   targetDate: string
   targetMinutes: number
 }): Array<Record<string, unknown>> {
+  const uid = opts.userId ?? TARGET_USER_ID
   const rows: Array<Record<string, unknown>> = []
   const targetMs = new Date(`${opts.targetDate}T09:00:00.000Z`).getTime()
   for (let i = 1; i <= opts.activeDays; i++) {
@@ -109,8 +111,8 @@ function buildBaselineEntries(opts: {
     const min = opts.baseMinutes + (i % 2 === 0 ? opts.jitterMinutes : -opts.jitterMinutes)
     const end = new Date(start.getTime() + min * 60_000)
     rows.push({
-      entry_id: `e-${i}`,
-      user_id: TARGET_USER_ID,
+      entry_id: `${uid}-e-${i}`,
+      user_id: uid,
       local_date: start.toISOString().slice(0, 10),
       started_at: start.toISOString(),
       ended_at: end.toISOString(),
@@ -122,8 +124,8 @@ function buildBaselineEntries(opts: {
   const tStart = new Date(`${opts.targetDate}T09:00:00.000Z`)
   const tEnd = new Date(tStart.getTime() + opts.targetMinutes * 60_000)
   rows.push({
-    entry_id: 'e-target',
-    user_id: TARGET_USER_ID,
+    entry_id: `${uid}-e-target`,
+    user_id: uid,
     local_date: opts.targetDate,
     started_at: tStart.toISOString(),
     ended_at: tEnd.toISOString(),
@@ -191,7 +193,6 @@ describe('analyticsAnomalies routes & explain', () => {
   it('skips users with fewer than 7 active days and enforces >= 60m min deviation guard', async () => {
     // Case A: only 5 active days -> skipped even with huge spike
     mockQuery
-      .mockResolvedValueOnce({ rows: [{ cnt: '1' }] })
       .mockResolvedValueOnce({
         rows: [
           {
@@ -222,14 +223,13 @@ describe('analyticsAnomalies routes & explain', () => {
     expect(newUserRes.body.disclaimer).toBe('Anomalies are statistical signals, not proof of misconduct.')
 
     // Verify stopped-entry filter in SQL
-    const entriesSql = String(mockQuery.mock.calls[2][0])
+    const entriesSql = String(mockQuery.mock.calls[1][0])
     expect(entriesSql).toContain("t.status = 'stopped'")
     expect(entriesSql).toContain('t.ended_at IS NOT NULL')
 
     // Case B: 10 active days with tiny jitter (2m), +20m spike -> |z| > 2 but < 60m min deviation -> NOT flagged
     mockQuery.mockReset()
     mockQuery
-      .mockResolvedValueOnce({ rows: [{ cnt: '1' }] })
       .mockResolvedValueOnce({
         rows: [
           {
@@ -260,7 +260,6 @@ describe('analyticsAnomalies routes & explain', () => {
     // Case C: 10 active days, +120m spike -> flagged as hours_spike
     mockQuery.mockReset()
     mockQuery
-      .mockResolvedValueOnce({ rows: [{ cnt: '1' }] })
       .mockResolvedValueOnce({
         rows: [
           {
@@ -388,7 +387,6 @@ describe('analyticsAnomalies routes & explain', () => {
     })
 
     mockQuery
-      .mockResolvedValueOnce({ rows: [{ cnt: '1' }] })
       .mockResolvedValueOnce({
         rows: [
           {
@@ -423,7 +421,6 @@ describe('analyticsAnomalies routes & explain', () => {
     }
     mockQuery.mockReset()
     mockQuery
-      .mockResolvedValueOnce({ rows: [{ cnt: '1' }] })
       .mockResolvedValueOnce({
         rows: [
           {
@@ -450,7 +447,6 @@ describe('analyticsAnomalies routes & explain', () => {
     // 2026-12-12 is a Saturday (non-working day for working_days=[1..5])
     const saturday = '2026-12-12'
     mockQuery
-      .mockResolvedValueOnce({ rows: [{ cnt: '1' }] })
       .mockResolvedValueOnce({
         rows: [
           {
@@ -486,7 +482,6 @@ describe('analyticsAnomalies routes & explain', () => {
     const todayUtc = new Date().toISOString().slice(0, 10)
     mockQuery.mockReset()
     mockQuery
-      .mockResolvedValueOnce({ rows: [{ cnt: '1' }] })
       .mockResolvedValueOnce({
         rows: [
           {
@@ -562,5 +557,79 @@ describe('analyticsAnomalies routes & explain', () => {
     })
     expect(okRes.status).toBe(200)
     expect(mockGenerateText).toHaveBeenCalledTimes(1)
+  })
+
+  it('detects anomalies across all 25 scoped users before paginating, applies assigned-admin scope, and returns total=2 on page 1 and empty on offset beyond total', async () => {
+    currentAuthUser = {
+      id: '44444444-4444-4444-8444-444444444444',
+      email: 'scoped@example.com',
+      name: 'Scoped Admin',
+      role: 'admin',
+      scope_mode: 'assigned',
+      is_active: true
+    }
+
+    const users = Array.from({ length: 25 }, (_, i) => {
+      const num = String(i + 1).padStart(2, '0')
+      return {
+        user_id: `00000000-0000-4000-8000-0000000000${num}`,
+        user_name: `User ${num}`,
+        user_email: `user${num}@example.com`,
+        created_local_date: '2026-11-01'
+      }
+    })
+
+    // Only users 22 and 25 (would be page 3 if paginated by user with limit=10) are anomalous
+    const entries = [
+      ...buildBaselineEntries({
+        userId: users[21].user_id,
+        activeDays: 10,
+        baseMinutes: 480,
+        jitterMinutes: 10,
+        targetDate: '2026-12-10',
+        targetMinutes: 600
+      }),
+      ...buildBaselineEntries({
+        userId: users[24].user_id,
+        activeDays: 10,
+        baseMinutes: 480,
+        jitterMinutes: 10,
+        targetDate: '2026-12-10',
+        targetMinutes: 660
+      })
+    ]
+
+    mockQuery
+      .mockResolvedValueOnce({ rows: users })
+      .mockResolvedValueOnce({ rows: entries })
+      .mockResolvedValueOnce({ rows: [{ cnt: 0 }] })
+
+    const page1Res = await request(app).get(
+      '/api/analytics/anomalies?from=2026-12-10&to=2026-12-10&limit=10&offset=0'
+    )
+    expect(page1Res.status).toBe(200)
+    expect(page1Res.body.total).toBe(2)
+    expect(page1Res.body.items).toHaveLength(2)
+    // User 25 has larger spike (660m vs 600m -> higher |z_score|), so sorted first
+    expect(page1Res.body.items[0].user_id).toBe(users[24].user_id)
+    expect(page1Res.body.items[1].user_id).toBe(users[21].user_id)
+
+    // Assigned-admin scope condition applied on users query
+    const usersSql = String(mockQuery.mock.calls[0][0])
+    expect(usersSql).toContain('u.id = $1')
+
+    // Offset beyond total returns empty items with total === 2
+    mockQuery.mockReset()
+    mockQuery
+      .mockResolvedValueOnce({ rows: users })
+      .mockResolvedValueOnce({ rows: entries })
+      .mockResolvedValueOnce({ rows: [{ cnt: 0 }] })
+
+    const beyondRes = await request(app).get(
+      '/api/analytics/anomalies?from=2026-12-10&to=2026-12-10&limit=10&offset=20'
+    )
+    expect(beyondRes.status).toBe(200)
+    expect(beyondRes.body.total).toBe(2)
+    expect(beyondRes.body.items).toEqual([])
   })
 })

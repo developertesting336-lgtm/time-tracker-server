@@ -23,6 +23,7 @@ import { toLocalDateAndSeconds } from './attendanceCalc.js'
 import { parseUtcDateRange } from './reportsService.js'
 import {
   AnalyticsServiceError,
+  MAX_ANALYTICS_LIMIT,
   addDays,
   buildUserScopeAndSearch,
   loadNormalizedSchedule,
@@ -339,6 +340,17 @@ function detectAnomaliesForUser(input: {
   return results
 }
 
+function compareAnomalies(a: AnomalyItem, b: AnomalyItem): number {
+  const severityDiff = Math.abs(b.z_score) - Math.abs(a.z_score)
+  if (severityDiff !== 0) return severityDiff
+  if (a.date !== b.date) return b.date.localeCompare(a.date)
+  const nameDiff = a.user_name.localeCompare(b.user_name)
+  if (nameDiff !== 0) return nameDiff
+  const idDiff = a.user_id.localeCompare(b.user_id)
+  if (idDiff !== 0) return idDiff
+  return a.anomaly_type.localeCompare(b.anomaly_type)
+}
+
 async function computeAnomaliesForUsers(input: {
   users: Array<{
     user_id: string
@@ -473,12 +485,7 @@ async function computeAnomaliesForUsers(input: {
     allItems.push(...detected)
   }
 
-  allItems.sort((a, b) => {
-    if (a.date !== b.date) return b.date.localeCompare(a.date)
-    const diff = Math.abs(b.z_score) - Math.abs(a.z_score)
-    if (diff !== 0) return diff
-    return a.user_name.localeCompare(b.user_name)
-  })
+  allItems.sort(compareAnomalies)
   return allItems
 }
 
@@ -504,22 +511,17 @@ export async function getAnalyticsAnomalies(input: {
     input.q
   )
 
-  const countRes = await pool.query<{ cnt: string }>(
-    `SELECT COUNT(*)::text AS cnt FROM users u WHERE ${whereSql}`,
-    params
-  )
-  const total = Number(countRes.rows[0]?.cnt ?? 0)
-
-  const tzIdx = params.length + 1
-  const limIdx = params.length + 2
-  const offIdx = params.length + 3
-  const usersRes = await pool.query<{
+  interface ScopedUserRow {
     user_id: string
     user_name: string
     user_email: string
     created_local_date: string
-  }>(
-    `SELECT
+  }
+
+  const tzIdx = params.length + 1
+  const limIdx = params.length + 2
+  const offIdx = params.length + 3
+  const usersSql = `SELECT
        u.id AS user_id,
        u.name AS user_name,
        u.email AS user_email,
@@ -527,20 +529,39 @@ export async function getAnalyticsAnomalies(input: {
      FROM users u
      WHERE ${whereSql}
      ORDER BY u.name ASC, u.id ASC
-     LIMIT $${limIdx} OFFSET $${offIdx}`,
-    [...params, schedule.timezone, input.limit, input.offset]
-  )
+     LIMIT $${limIdx} OFFSET $${offIdx}`
 
-  const items = await computeAnomaliesForUsers({
-    users: usersRes.rows,
-    from: range.from,
-    to: range.to,
-    timezone: schedule.timezone,
-    todayLocal: nowLocal.date,
-    workingDays: schedule.working_days,
-    startTime: schedule.start_time,
-    endTime: schedule.end_time
-  })
+  const allAnomalies: AnomalyItem[] = []
+  let userOffset = 0
+  const maxUserBatches = 50
+  for (let batch = 0; batch < maxUserBatches; batch++) {
+    const usersRes = await pool.query<ScopedUserRow>(usersSql, [
+      ...params,
+      schedule.timezone,
+      MAX_ANALYTICS_LIMIT,
+      userOffset
+    ])
+    if (usersRes.rows.length === 0) break
+
+    const batchAnomalies = await computeAnomaliesForUsers({
+      users: usersRes.rows,
+      from: range.from,
+      to: range.to,
+      timezone: schedule.timezone,
+      todayLocal: nowLocal.date,
+      workingDays: schedule.working_days,
+      startTime: schedule.start_time,
+      endTime: schedule.end_time
+    })
+    allAnomalies.push(...batchAnomalies)
+
+    if (usersRes.rows.length < MAX_ANALYTICS_LIMIT) break
+    userOffset += usersRes.rows.length
+  }
+
+  allAnomalies.sort(compareAnomalies)
+  const total = allAnomalies.length
+  const items = allAnomalies.slice(input.offset, input.offset + input.limit)
 
   return {
     from: range.from,
