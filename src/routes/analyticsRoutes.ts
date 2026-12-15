@@ -7,6 +7,7 @@ import { isUsingMemoryFallback, getUserById } from '../db.js'
 import { AuthenticatedRequest, requireAuth, requireRole } from '../middleware/auth.js'
 import {
   AnalyticsServiceError,
+  getAnalyticsApps,
   getAnalyticsCompare,
   getAnalyticsMonthly,
   getAnalyticsOvertime,
@@ -301,6 +302,39 @@ analyticsRouter.get(
       )
     } catch (err) {
       handleError(res, 'GET /analytics/monthly', err)
+    }
+  }
+)
+
+analyticsRouter.get(
+  '/analytics/apps',
+  requireAuth,
+  requireRole('super_admin', 'admin'),
+  async (req: AuthenticatedRequest, res: Response): Promise<void> => {
+    if (isUsingMemoryFallback()) {
+      res.status(503).json({ error: 'Analytics requires PostgreSQL' })
+      return
+    }
+    const parsed = BaseQuerySchema.safeParse(req.query)
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid query parameters' })
+      return
+    }
+    try {
+      res.json(
+        await getAnalyticsApps({
+          viewerId: req.user!.id,
+          viewerRole: req.user!.role,
+          viewerScopeMode: req.user!.scope_mode ?? 'all',
+          from: parsed.data.from,
+          to: parsed.data.to,
+          q: parsed.data.q,
+          limit: parsed.data.limit,
+          offset: parsed.data.offset
+        })
+      )
+    } catch (err) {
+      handleError(res, 'GET /analytics/apps', err)
     }
   }
 )

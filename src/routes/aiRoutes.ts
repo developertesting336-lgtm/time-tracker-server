@@ -7,6 +7,10 @@ import { z } from 'zod'
 import { isUsingMemoryFallback } from '../db.js'
 import { AuthenticatedRequest, requireAuth, requireRole } from '../middleware/auth.js'
 import {
+  AiAppClassificationError,
+  classifyNewApplications
+} from '../services/aiAppClassificationService.js'
+import {
   AiSummaryServiceError,
   generateAiDailySummary
 } from '../services/aiDailySummaryService.js'
@@ -79,6 +83,37 @@ aiRouter.post(
         err instanceof Error ? err.message : String(err)
       )
       res.status(500).json({ error: 'Failed to generate AI daily summary' })
+    }
+  }
+)
+
+aiRouter.post(
+  '/ai/app-category-suggestions',
+  requireAuth,
+  requireRole('super_admin', 'admin'),
+  aiDailySummaryLimiter,
+  async (req: AuthenticatedRequest, res: Response): Promise<void> => {
+    if (isUsingMemoryFallback()) {
+      res.status(503).json({ error: 'App classification requires PostgreSQL' })
+      return
+    }
+    try {
+      const result = await classifyNewApplications({
+        viewerId: req.user!.id,
+        viewerRole: req.user!.role,
+        viewerScopeMode: req.user!.scope_mode ?? 'all'
+      })
+      res.json(result)
+    } catch (err) {
+      if (err instanceof AiAppClassificationError || err instanceof AiProviderError) {
+        res.status(err.status).json({ error: err.message })
+        return
+      }
+      console.error(
+        '[aiRoutes] POST /ai/app-category-suggestions error:',
+        err instanceof Error ? err.message : String(err)
+      )
+      res.status(500).json({ error: 'Failed to classify applications' })
     }
   }
 )

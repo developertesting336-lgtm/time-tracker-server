@@ -267,6 +267,17 @@ export const UpdateAttendanceScheduleSchema = z
 
 export type UpdateAttendanceScheduleInput = z.infer<typeof UpdateAttendanceScheduleSchema>
 
+export const ActivityCategorySchema = z.enum(['productive', 'neutral', 'unproductive'])
+export type ActivityCategory = z.infer<typeof ActivityCategorySchema>
+
+export const UpsertActivityCategorySchema = z.object({
+  target_type: z.literal('app').default('app'),
+  target_value: z.string().trim().min(1, 'App name is required').max(255, 'App name is too long'),
+  category: ActivityCategorySchema
+})
+
+export type UpsertActivityCategoryInput = z.infer<typeof UpsertActivityCategorySchema>
+
 export interface UserRecord {
   id: string
   email: string
