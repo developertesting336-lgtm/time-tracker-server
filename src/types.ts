@@ -302,16 +302,6 @@ export const NlAnalyticsQuestionBodySchema = z.object({
     .max(300, 'Question cannot exceed 300 characters')
 })
 
-export const NlIntentTypeSchema = z.enum([
-  'top_overtime',
-  'productivity_ranking',
-  'workload_overloaded',
-  'attendance_summary',
-  'app_categories',
-  'unsupported'
-])
-export type NlIntentType = z.infer<typeof NlIntentTypeSchema>
-
 export const NlPeriodSchema = z.enum([
   'today',
   'yesterday',
@@ -324,16 +314,39 @@ export const NlPeriodSchema = z.enum([
 ])
 export type NlPeriod = z.infer<typeof NlPeriodSchema>
 
-export const NlIntentSchema = z
+export const NlScopeSchema = z.enum(['in_app', 'off_topic'])
+export type NlScope = z.infer<typeof NlScopeSchema>
+
+export const NlMetricSchema = z.enum([
+  'tracked_hours',
+  'overtime',
+  'late_days',
+  'absences',
+  'days_present',
+  'utilization',
+  'productive_time',
+  'unproductive_time',
+  'app_duration',
+  'active_users',
+  'unsupported'
+])
+export type NlMetric = z.infer<typeof NlMetricSchema>
+
+export const NlGroupBySchema = z.enum(['user', 'app', 'project', 'none'])
+export type NlGroupBy = z.infer<typeof NlGroupBySchema>
+
+export const NlPlanSchema = z
   .object({
-    intent: NlIntentTypeSchema,
+    scope: NlScopeSchema,
+    metric: NlMetricSchema.default('unsupported'),
+    group_by: NlGroupBySchema.default('none'),
     period: NlPeriodSchema.default('this_month'),
     sort: z.enum(['desc', 'asc']).default('desc'),
     limit: z.number().int().min(1).max(20).default(5),
     q: z.string().trim().max(60).optional()
   })
   .strict()
-export type NlIntent = z.infer<typeof NlIntentSchema>
+export type NlPlan = z.infer<typeof NlPlanSchema>
 
 export interface UserRecord {
   id: string
