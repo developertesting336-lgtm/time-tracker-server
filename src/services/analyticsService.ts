@@ -1,6 +1,7 @@
 // server/src/services/analyticsService.ts
 // Advanced Admin Analytics queries and pure computation helpers.
 
+import { BROWSER_APPS_LIST } from '../constants/browserApps.js'
 import { getPool } from '../db.js'
 import type { AdminScopeMode, UserRole } from '../types.js'
 import {
@@ -1374,5 +1375,193 @@ export async function getAnalyticsMonthly(input: {
       late_days: summaryLateDays,
       absences: summaryAbsences
     }
+  }
+}
+
+export const APPS_ANALYTICS_LABEL = 'Suggested categories, not proof of productivity'
+
+export interface AppsAnalyticsItem {
+  user_id: string
+  user_name: string
+  user_email: string
+  productive_ms: number
+  neutral_ms: number
+  unproductive_ms: number
+  unclassified_ms: number
+  total_segment_ms: number
+}
+
+export async function getAnalyticsApps(input: {
+  viewerId: string
+  viewerRole: UserRole
+  viewerScopeMode: AdminScopeMode
+  from?: string
+  to?: string
+  q?: string
+  limit: number
+  offset: number
+}): Promise<{
+  from: string
+  to: string
+  timezone: string
+  label: string
+  total: number
+  limit: number
+  offset: number
+  items: AppsAnalyticsItem[]
+}> {
+  const pool = getPool()
+  if (!pool) throw new AnalyticsServiceError(503, 'Analytics requires PostgreSQL')
+
+  const { schedule, nowLocal } = await loadNormalizedSchedule()
+  const range = resolveAnalyticsRange(input.from, input.to, schedule.timezone, nowLocal.date)
+  const { whereSql, params } = buildUserScopeAndSearch(
+    input.viewerId,
+    input.viewerRole,
+    input.viewerScopeMode,
+    input.q
+  )
+
+  const countRes = await pool.query<{ cnt: string }>(
+    `SELECT COUNT(*)::text AS cnt FROM users u WHERE ${whereSql}`,
+    params
+  )
+  const total = Number(countRes.rows[0]?.cnt ?? 0)
+
+  const pLim = params.length + 1
+  const pOff = params.length + 2
+  const usersRes = await pool.query<{
+    user_id: string
+    user_name: string
+    user_email: string
+  }>(
+    `SELECT u.id AS user_id, u.name AS user_name, u.email AS user_email
+     FROM users u
+     WHERE ${whereSql}
+     ORDER BY u.name ASC, u.id ASC
+     LIMIT $${pLim} OFFSET $${pOff}`,
+    [...params, input.limit, input.offset]
+  )
+
+  const pageUserIds = usersRes.rows.map((u) => u.user_id)
+  const totalsMap = new Map<
+    string,
+    { productive_ms: number; neutral_ms: number; unproductive_ms: number; unclassified_ms: number }
+  >()
+
+  if (pageUserIds.length > 0) {
+    const aggRes = await pool.query<{
+      user_id: string
+      productive_ms: string | number
+      neutral_ms: string | number
+      unproductive_ms: string | number
+      unclassified_ms: string | number
+    }>(
+      `WITH clipped AS (
+         SELECT
+           t.user_id,
+           LOWER(REGEXP_REPLACE(TRIM(s.app_name), '\\.exe$', '', 'i')) AS normalized_app,
+           GREATEST(s.started_at, $2::timestamptz) AS seg_start,
+           LEAST(s.ended_at, $3::timestamptz) AS seg_end
+         FROM activity_segments s
+         INNER JOIN time_entries t ON t.id = s.entry_id
+         WHERE t.user_id = ANY($1::uuid[])
+           AND t.status = 'stopped'
+           AND t.ended_at IS NOT NULL
+           AND s.ended_at > $2::timestamptz
+           AND s.started_at < $3::timestamptz
+           AND TRIM(s.app_name) <> ''
+       ),
+       ordered AS (
+         SELECT
+           user_id,
+           normalized_app,
+           seg_start,
+           seg_end,
+           MAX(seg_end) OVER (
+             PARTITION BY user_id, normalized_app
+             ORDER BY seg_start ASC, seg_end ASC
+             ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
+           ) AS prev_max_end
+         FROM clipped
+         WHERE seg_end > seg_start
+       ),
+       islands AS (
+         SELECT
+           user_id,
+           normalized_app,
+           seg_start,
+           seg_end,
+           SUM(CASE WHEN prev_max_end IS NULL OR seg_start > prev_max_end THEN 1 ELSE 0 END)
+             OVER (PARTITION BY user_id, normalized_app ORDER BY seg_start ASC, seg_end ASC) AS grp
+         FROM ordered
+       ),
+       merged AS (
+         SELECT
+           user_id,
+           normalized_app,
+           EXTRACT(EPOCH FROM (MAX(seg_end) - MIN(seg_start))) * 1000 AS merged_ms
+         FROM islands
+         GROUP BY user_id, normalized_app, grp
+       ),
+       categorized AS (
+         SELECT
+           m.user_id,
+           CASE
+             WHEN m.normalized_app = ANY($4::text[]) THEN 'neutral'
+             ELSE r.category
+           END AS effective_category,
+           m.merged_ms
+         FROM merged m
+         LEFT JOIN activity_category_rules r
+           ON r.target_type = 'app'
+          AND r.target_value = m.normalized_app
+       )
+       SELECT
+         user_id,
+         COALESCE(SUM(merged_ms) FILTER (WHERE effective_category = 'productive'), 0)::bigint AS productive_ms,
+         COALESCE(SUM(merged_ms) FILTER (WHERE effective_category = 'neutral'), 0)::bigint AS neutral_ms,
+         COALESCE(SUM(merged_ms) FILTER (WHERE effective_category = 'unproductive'), 0)::bigint AS unproductive_ms,
+         COALESCE(SUM(merged_ms) FILTER (WHERE effective_category IS NULL), 0)::bigint AS unclassified_ms
+       FROM categorized
+       GROUP BY user_id`,
+      [pageUserIds, range.fromUtc.toISOString(), range.toUtc.toISOString(), BROWSER_APPS_LIST]
+    )
+
+    for (const row of aggRes.rows) {
+      totalsMap.set(row.user_id, {
+        productive_ms: Number(row.productive_ms ?? 0),
+        neutral_ms: Number(row.neutral_ms ?? 0),
+        unproductive_ms: Number(row.unproductive_ms ?? 0),
+        unclassified_ms: Number(row.unclassified_ms ?? 0)
+      })
+    }
+  }
+
+  const items: AppsAnalyticsItem[] = usersRes.rows.map((u) => {
+    const t = totalsMap.get(u.user_id) ?? {
+      productive_ms: 0,
+      neutral_ms: 0,
+      unproductive_ms: 0,
+      unclassified_ms: 0
+    }
+    return {
+      user_id: u.user_id,
+      user_name: u.user_name,
+      user_email: u.user_email,
+      ...t,
+      total_segment_ms: t.productive_ms + t.neutral_ms + t.unproductive_ms + t.unclassified_ms
+    }
+  })
+
+  return {
+    from: range.from,
+    to: range.to,
+    timezone: schedule.timezone,
+    label: APPS_ANALYTICS_LABEL,
+    total,
+    limit: input.limit,
+    offset: input.offset,
+    items
   }
 }

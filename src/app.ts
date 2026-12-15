@@ -17,6 +17,7 @@ import { aiRouter } from './routes/aiRoutes.js'
 import { usersRouter } from './routes/usersRoutes.js'
 import { tasksRouter } from './routes/tasksRoutes.js'
 import { screenshotsRouter } from './routes/screenshotsRoutes.js'
+import { activityCategoryRouter } from './routes/activityCategoryRoutes.js'
 import { adminsRouter } from './routes/adminsRoutes.js'
 import { superAdminRouter } from './routes/superAdminRoutes.js'
 import { isUsingMemoryFallback } from './db.js'
@@ -66,6 +67,7 @@ export function createApp(): Express {
   app.use('/api', projectsAdminRouter)
   app.use('/api', projectsRouter)
   app.use('/api', screenshotsRouter)
+  app.use('/api', activityCategoryRouter)
   app.use('/api', attendanceRouter)
   app.use('/api', analyticsRouter)
   app.use('/api', aiRouter)
