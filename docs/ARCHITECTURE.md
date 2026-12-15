@@ -84,6 +84,7 @@ Pure TypeScript functions with zero Node/Electron dependencies so both Main and 
 | `time-tracker/src/shared/recoveryUtils.ts` | Crash-recovery decision logic (`evaluateRecoveryState`) for unclosed timer sessions on app restart. |
 | `time-tracker/src/shared/activityUtils.ts` | Window-title sanitization, OS app-name normalization, junk-window filtering, and the 2-second minimum focus rule. |
 | `time-tracker/src/shared/analyticsUtils.ts` | Analytics date presets (`7d`/`30d`/`this_month`/`custom`), 92-day validation, duration/score formatting, and comparison picker helpers. |
+| `time-tracker/src/shared/anomalyFormatUtils.ts` | Plain-language anomaly titles/meanings, severity badge mapping, `Xh Ym` comparison text, and timezone-aware date formatting. |
 | `time-tracker/src/shared/attendanceFormat.ts` | Timezone-aware attendance formatting, status badges, and timezone dropdown helpers. |
 | `time-tracker/src/shared/ipcErrorUtils.ts` | `getIpcErrorMessage` helper stripping Electron's `"Error invoking remote method ..."` prefix. |
 
@@ -111,7 +112,8 @@ Pure TypeScript functions with zero Node/Electron dependencies so both Main and 
 | `time-tracker/src/main/superAdminService.ts` | Main-process client for Super Admin console (`/api/super-admin/*`, `/api/admins/*`). |
 | `time-tracker/src/main/services/attendanceService.ts` | Main-process client for Attendance Management (`/api/attendance/*`). |
 | `time-tracker/src/main/services/analyticsService.ts` | Main-process client for Advanced Admin Analytics (`/api/analytics/*`). |
-| `time-tracker/src/main/services/aiService.ts` | Main-process client for AI Daily Summary (`POST /api/ai/daily-summary`). |
+| `time-tracker/src/main/services/managementReportService.ts` & `managementReportHtml.ts` | Main-process client for `/api/analytics/management-report` and escaped-HTML + `webContents.printToPDF` PDF export. |
+| `time-tracker/src/main/services/aiService.ts` | Main-process client for `/api/ai/*` (`daily-summary`, `app-category-suggestions`, `anomalies/explain`, `analytics/query`). |
 | `time-tracker/src/main/windowManager.ts` | Creates `BrowserWindow`, enforces dark background, handles close-to-tray, and sizes window by user role. |
 | `time-tracker/src/main/tray.ts` | System tray icon, live timer tooltip, context menu, and quit handling. |
 | `time-tracker/src/main/autoStart.ts` | Configures OS login auto-start (`--hidden` flag). |
@@ -138,7 +140,9 @@ Pure TypeScript functions with zero Node/Electron dependencies so both Main and 
 | `pages/LoginPage.tsx` & `AccountBlockedPage.tsx` | Two-panel login screen (no Advanced URL editor) and blocked-account notice screen. |
 | `pages/dashboard/OverviewView.tsx`, `ProjectsManageView.tsx`, `TasksView.tsx` | Admin/Manager dashboard views using server-side search/filter/pagination, KPI summary cards, project CRUD/members/breakdown, and task management. |
 | `pages/dashboard/AttendanceView.tsx` & `AttendanceDetailDrawer.tsx` | Admin Attendance sub-tab (`Daily`, `Monthly`, `Alerts`, `Schedule`) and right-side employee detail drawer with on-demand AI Daily Summary. |
-| `pages/dashboard/AnalyticsView.tsx` | Admin Analytics sub-tab (`Productivity`, `Workload`, `Overtime`, `Comparison`, `Weekly`, `Monthly`). |
+| `pages/dashboard/AnalyticsView.tsx` | Admin Analytics sub-tab (`Productivity`, `Workload`, `Overtime`, `Comparison`, `Weekly`, `Monthly`, `Apps`, `Anomalies`). |
+| `pages/dashboard/AskAiView.tsx` | Dedicated `"Ask AI"` page (`super_admin`/`admin`) for Natural Language Analytics (`ai:nlAnalyticsQuery`). |
+| `pages/dashboard/ReportsView.tsx` | Dedicated `"Reports"` page (`super_admin`/`admin`) for deterministic Management Reports with Markdown and PDF export. |
 | `pages/superadmin/SuperAdminDashboard.tsx` & `SuperAdminModals.tsx` | Superadmin Control Center: admin oversight, cascade blocking, self-edit, default password management, and Audit Logs viewer. |
 | `pages/dashboard/ScreenshotModal.tsx` | Screen Surveillance modal: large preview, fullscreen overlay, horizontal thumbnail strip, capture, single/all delete, and download. |
 | `pages/dashboard/UserDetailsModal.tsx`, `CreateUserModal.tsx`, `EditUserModal.tsx`, `DeactivateUserModal.tsx` | Admin/Manager modals for inspecting user sessions and managing team accounts. |
@@ -165,8 +169,8 @@ Pure TypeScript functions with zero Node/Electron dependencies so both Main and 
 | `server/src/routes/reportsRoutes.ts` | `/api/reports/*` summary, by-user, by-project, by-day, and user-details queries. |
 | `server/src/routes/screenshotsRoutes.ts` | `/api/screenshots/*` settings, consent, capture requests, JPEG upload, signed URLs, download, and single/bulk delete. |
 | `server/src/routes/attendanceRoutes.ts`, `analyticsRoutes.ts`, `aiRoutes.ts`, `activityCategoryRoutes.ts` | `/api/attendance/*`, `/api/analytics/*` (including `/analytics/apps`), `/api/ai/*` (Daily Summary & App Classification), and `/api/activity/*` category rules. |
-| `server/src/constants/browserApps.ts` | Normalized browser process set (`BROWSER_APPS`) and `normalizeAppName` / `isBrowserApp` helpers. |
-| `server/src/services/authService.ts`, `reportsService.ts`, `screenshotsService.ts`, `screenshotStorage.ts`, `superAdminService.ts`, `attendanceService.ts`, `analyticsService.ts`, `aiProvider.ts`, `aiDailySummaryService.ts`, `aiAppClassificationService.ts`, `activityCategoryService.ts` | Server business logic, shared user/stats listing, audit logging, cascade blocking, Supabase/local screenshot storage, attendance/analytics queries, Gemini provider + quota, and auto app classification. |
+| `server/src/constants/browserApps.ts` & `anomalyThresholds.ts` | Normalized browser process set (`BROWSER_APPS`) and centralized anomaly detection thresholds (`ANOMALY_*`). |
+| `server/src/services/authService.ts`, `reportsService.ts`, `screenshotsService.ts`, `screenshotStorage.ts`, `superAdminService.ts`, `attendanceService.ts`, `analyticsService.ts`, `analyticsAnomalyService.ts`, `anomalyStats.ts`, `managementReportService.ts`, `aiProvider.ts`, `aiDailySummaryService.ts`, `aiAppClassificationService.ts`, `aiAnomalyExplainService.ts`, `nlAnalyticsService.ts`, `activityCategoryService.ts` | Server business logic, shared user/stats listing, audit logging, cascade blocking, Supabase/local screenshot storage, attendance/analytics/anomaly/report queries, Gemini provider + per-feature quota, and AI features. |
 
 ---
 
@@ -214,13 +218,13 @@ All communication between React and Electron Main uses two patterns:
 | **System** | `system:openSettings` | Open OS privacy/accessibility settings (e.g., screen/input permissions). |
 | **Auth** | `auth:getStatus`, `auth:login`, `auth:logout`, `auth:changePassword`, `auth:setServerUrl` | Manage user login, JWT session, password updates, and server URL. |
 | **Sync** | `sync:getState`, `sync:trigger` | Inspect pending/failed/synced counts and trigger immediate background sync. |
-| **Reports** | `reports:summary`, `reports:byUser`, `reports:byProject`, `reports:byDay`, `reports:userDetails` | Admin/Manager reporting queries proxied through Main with auth. |
+| **Reports** | `reports:summary`, `reports:byUser`, `reports:byProject`, `reports:byDay`, `reports:userDetails`, `reports:managementReport`, `reports:exportPdf` | Admin/Manager reporting queries and deterministic Management Report + PDF export (`admin`/`super_admin` for management report). |
 | **Users** | `users:list`, `users:create`, `users:update`, `users:resetPassword` | Admin user management. |
 | **Input** | `input:getTodayTotals`, `input:getStatus`, `input:setEnabled` | Read/toggle opt-in keyboard/mouse activity counts. |
 | **Screenshots** | `screenshots:getSettings`, `screenshots:refreshSettings`, `screenshots:capture`, `screenshots:getScreenshots`, `screenshots:getScreenshotUrl`, `screenshots:deleteAll`, `screenshots:deleteOne`, `screenshots:download` | Screenshot settings, on-demand capture trigger, signed URLs, single/bulk delete, and main-process file download. |
 | **Attendance** | `attendance:getSchedule`, `attendance:updateSchedule`, `attendance:daily`, `attendance:monthly`, `attendance:alerts`, `attendance:alertsSummary` | Work schedule CRUD, daily/monthly attendance reports, and missing-attendance alerts (`admin`/`super_admin`). |
-| **Analytics** | `analytics:productivity`, `analytics:compare`, `analytics:workload`, `analytics:overtime`, `analytics:weekly`, `analytics:monthly` | Advanced Admin Analytics queries (`admin`/`super_admin`). |
-| **AI** | `ai:dailySummary` | On-demand AI Daily Summary (`POST /api/ai/daily-summary`, `admin`/`super_admin`). |
+| **Analytics** | `analytics:productivity`, `analytics:compare`, `analytics:workload`, `analytics:overtime`, `analytics:weekly`, `analytics:monthly`, `analytics:apps`, `analytics:anomalies` | Advanced Admin Analytics queries (`admin`/`super_admin`). |
+| **AI** | `ai:dailySummary`, `ai:appCategorySuggestions`, `ai:explainAnomaly`, `ai:nlAnalyticsQuery` | On-demand AI endpoints (`admin`/`super_admin`). |
 
 ### One-Way & Push Channels
 
@@ -609,11 +613,13 @@ All attendance endpoints require `requireAuth` + `requireRole('super_admin', 'ad
 | `GET /api/analytics/weekly` | `super_admin`, `admin` | ISO week breakdown (`partial: true` when clipped by `[from, to]`), optional `user_id` filter. |
 | `GET /api/analytics/monthly` | `super_admin`, `admin` | Monthly trend buckets (`partial: true` when clipped) plus per-user `days_present`, `late_days`, `absences`, and `overtime_ms` (no activity score). |
 | `GET /api/analytics/apps` | `super_admin`, `admin` | Per-user app category time breakdown (see Section 13). |
+| `GET /api/analytics/anomalies` | `super_admin`, `admin` | Deterministic 28-day baseline anomaly detection across all scoped users (see Section 14). |
+| `GET /api/analytics/management-report` | `super_admin`, `admin` | Deterministic multi-section Management Report (zero LLM calls; see Section 15). |
 
 ### 3. Desktop Main, Preload & Renderer (`time-tracker/`)
 
-- **Main & Preload:** `time-tracker/src/main/services/analyticsService.ts`, `index.ts` (`analytics:productivity`, `analytics:compare`, `analytics:workload`, `analytics:overtime`, `analytics:weekly`, `analytics:monthly`), exposed at `window.api.analytics`.
-- **Renderer:** `AnalyticsView.tsx` (admin sub-tab `"Analytics"` in `App.tsx`, `super_admin`/`admin` only) with Productivity, Workload, Overtime, Comparison (searchable multi-select picker, max 10, 300 ms debounce, no mount fetch), Weekly, and Monthly views, using `time-tracker/src/shared/analyticsUtils.ts`.
+- **Main & Preload:** `time-tracker/src/main/services/analyticsService.ts`, `managementReportService.ts`, `index.ts` (`analytics:*`, `reports:managementReport`, `reports:exportPdf`), exposed at `window.api.analytics` and `window.api.reports`.
+- **Renderer:** `AnalyticsView.tsx` (admin sub-tab `"Analytics"` in `App.tsx`, `super_admin`/`admin` only) with Productivity, Workload, Overtime, Comparison (searchable multi-select picker, max 10, 300 ms debounce, no mount fetch), Weekly, Monthly, Apps, and Anomalies views, using `time-tracker/src/shared/analyticsUtils.ts` and `anomalyFormatUtils.ts`. `AskAiView.tsx` (`"Ask AI"`) and `ReportsView.tsx` (`"Reports"`) are top-level admin sections gated by `canViewAttendance`.
 
 ---
 
@@ -646,3 +652,28 @@ All attendance endpoints require `requireAuth` + `requireRole('super_admin', 'ad
   - Paginates active scoped users first, then aggregates clipped stopped-entry `activity_segments` for that page using SQL gap-and-islands interval merging (`MAX(seg_end) OVER (...)`) per `(user_id, normalized_app)` to prevent overlapping-segment inflation.
   - Applies browser-neutral read precedence (`CASE WHEN normalized_app = ANY($browsers) THEN 'neutral' ELSE r.category END`), keeps `unclassified_ms` separate from `neutral_ms`, never selects `window_title`, never invokes AI, and labels results `"Suggested categories, not proof of productivity"`.
 - **Known Limitation:** `v17` supports `target_type = 'app'` only; browser-tab (`domain` / `title_keyword`) classification and rule metadata columns require a future `v18` migration.
+
+---
+
+## 14. Anomaly Detection & Natural Language Analytics
+
+- **Deterministic Anomaly Detection (`GET /api/analytics/anomalies` in `analyticsRoutes.ts`, `analyticsAnomalyService.ts`, `anomalyStats.ts`, `constants/anomalyThresholds.ts`):**
+  - Evaluates stopped `time_entries`, `input_buckets`, `attendance_schedules`, and read-only `activity_segments` category rules across **all** scoped users (batched in `MAX_ANALYTICS_LIMIT = 100` pages), then sorts deterministically (`|z_score|` desc, `date` desc, `user_name` asc, `user_id` asc, `anomaly_type` asc) and slices `limit`/`offset` so `total` equals total detected anomalies.
+  - Evaluates `hours_spike`, `hours_drop`, `after_hours_burst`, `low_input_long_session`, and `unproductive_spike` against a 28-day rolling baseline (`|z| > 2`, 7-active-day minimum, and minimum absolute deviation thresholds). Zero LLM calls.
+  - Desktop `AnalyticsView.tsx` (`Anomalies` tab) formats items via `time-tracker/src/shared/anomalyFormatUtils.ts` into plain-language titles, one-line meanings, `Xh Ym` comparisons against `"usual"`, timezone-aware dates, and severity badges (`Slightly unusual` for `|z| < 3`, `Unusual` for `3..6`, `Very unusual` for `> 6`, with raw `z` in tooltip). Clamps `offset` if it exceeds `total`.
+- **On-Demand Explanation (`POST /api/ai/anomalies/explain` in `aiRoutes.ts`, `aiAnomalyExplainService.ts`):**
+  - Recomputes the anomaly server-side (`404` if not found, without consuming quota), enforces `canAccessUserInAssignedScope`, sends only anonymized numbers (no PII), and caches in memory.
+- **Natural Language Analytics (`POST /api/ai/analytics/query` in `aiRoutes.ts`, `nlAnalyticsService.ts`, `AskAiView.tsx`):**
+  - The LLM converts the admin's question into a strict `NlAnalyticsPlanSchema` (never sees or executes SQL, and never sees employee rows). The server executes existing scoped service functions and formats deterministic template answers with `"AI-generated suggestion, not proof of productivity"`.
+
+---
+
+## 15. Deterministic Management Report Generator
+
+- **Server (`GET /api/analytics/management-report` in `analyticsRoutes.ts`, `managementReportService.ts`):**
+  - Deterministic (zero LLM calls), `requireAuth` + `requireRole('super_admin', 'admin')`, `503` on memory fallback, `ManagementReportQuerySchema` (`from`, `to` via `resolveAnalyticsRange`, max 92 days).
+  - Composes `getAnalyticsProductivity`, `getAnalyticsMonthly`, `getAnalyticsWorkload`, `getAnalyticsApps`, `getEmployeeProjectBreakdown` (paged via `MAX_ANALYTICS_LIMIT` and summed per project), and `getAnalyticsAnomalies`, forwarding `viewerId`, `viewerRole`, and `viewerScopeMode` to every service.
+  - Returns `totals`, `attendance`, `workload`, `app_categories` (`"Suggested categories, not proof of productivity"`), `top_projects` (top 10), and `anomalies` (`"Anomalies are statistical signals, not proof of misconduct."`). Does not modify `reportsService.ts` or `reportsRoutes.ts`.
+- **Desktop (`time-tracker/`):**
+  - `src/main/services/managementReportService.ts` and `managementReportHtml.ts`, IPC `reports:managementReport` and `reports:exportPdf`, preload `window.api.reports`.
+  - `ReportsView.tsx` (`'reports'` admin sub-section in `App.tsx`, gated by `canViewAttendance`) provides a period picker, section cards/tables, `"Download Markdown"` (Blob), and `"Export PDF"` (escaped HTML written to a temp file, rendered in a hidden `BrowserWindow` with `nodeIntegration: false`, `contextIsolation: true`, `sandbox: true`, `javascript: false`, `webContents.printToPDF`, `dialog.showSaveDialog`, and temp-file cleanup in `finally`).

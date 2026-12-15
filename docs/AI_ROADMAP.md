@@ -82,12 +82,12 @@ Because all AI features share `AI_DAILY_MAX_CALLS` (default `200`/day):
     - `POST /api/ai/anomalies/explain` takes `{ user_id, date, anomaly_type }` (or returns deterministic metrics on `GET /api/analytics/anomalies` with **zero** LLM calls).
     - Sends only anonymized aggregate numbers (`"the employee"`, `z_score`, baseline avg, observed value, date) to Gemini for a 2–3 sentence neutral explanation.
 - **Backend:**
-  - `GET /api/analytics/anomalies?from=&to=&q=&limit=&offset=` (`super_admin`, `admin`; `BaseQuerySchema`, 92-day max, assigned-scope SQL, paginated users first, `503` on memory fallback).
+  - `GET /api/analytics/anomalies?from=&to=&q=&limit=&offset=` (`super_admin`, `admin`; `BaseQuerySchema`, 92-day max, assigned-scope SQL across all scoped users batched by `MAX_ANALYTICS_LIMIT`, deterministic sort + in-memory slice so `total` is total anomalies, `503` on memory fallback).
   - `POST /api/ai/anomalies/explain` (`requireAuth` → `requireRole('super_admin', 'admin')` → rate limiter → `canAccessUserInAssignedScope` → `consumeDailyAiQuota()` + cache).
   - New Zod schemas in `src/types.ts`. No new migration required.
 - **Desktop:**
   - IPC: `analytics:anomalies`, `ai:explainAnomaly`.
-  - Renderer: new `"Anomalies"` sub-tab in `AnalyticsView.tsx` showing flagged patterns with `z_score` badge, deterministic summary, and an on-demand `"Explain"` button (one-time privacy consent reused from session).
+  - Renderer: new `"Anomalies"` sub-tab in `AnalyticsView.tsx` showing plain-language titles/meanings, `Xh Ym` comparisons against `"usual"`, severity badges (`Slightly unusual` / `Unusual` / `Very unusual` with raw `z` in tooltip), and an on-demand `"Explain"` button (one-time privacy consent reused from session).
 - **Safety & Privacy:** No names, emails, IDs, window titles, URLs, or screenshots sent to LLM; untrusted-data framing; `"AI-generated suggestion, not proof of productivity"` label; explicit note that anomalies are statistical signals, not misconduct proof.
 - **Tests:** `server/test/analyticsAnomalies.test.ts` (z-score math, new-user `< 7` days guard, role/scope matrix, stopped-entry filter, schema-aware SQL check, no PII in explain prompt); `time-tracker/test/analyticsServiceUnit.test.ts` (extend).
 - **Effort:** **M** (depends on `analyticsService.ts` + `aiProvider.ts`).
@@ -192,7 +192,7 @@ Because all AI features share `AI_DAILY_MAX_CALLS` (default `200`/day):
 | **M2: Anomaly Detection** | `GET /api/analytics/anomalies` (28-day z-score) + `POST /api/ai/anomalies/explain` + `"Anomalies"` sub-tab in `AnalyticsView` | M | Yes |
 | **M3: Workload Prediction** | `GET /api/analytics/workload-predictions` (4–6 week OLS regression) + `POST /api/ai/workload-prediction/summary` + Forecast view in Workload tab | M | Yes |
 | **M4: Natural Language Analytics** | `POST /api/ai/analytics/query` (whitelisted intent extraction -> existing analytics services -> deterministic/safe answer) + Ask bar in `AnalyticsView` | M/L | Yes |
-| **M5: AI Report Generator** | `POST /api/ai/reports/generate` + Markdown/PDF export in `AnalyticsView` | M/L | Yes |
+| **M5: Management Report Generator** | Deterministic `GET /api/analytics/management-report` + `ReportsView.tsx` Markdown & `printToPDF` export (0 LLM calls; AI narrative deferred) | M/L | Yes |
 | **M6: Migration `v18` (Domain/Tab Classification)** | Separate approval for `v18` (`target_type IN ('app','domain','title_keyword')`, `source`, `confidence`) + desktop domain extraction | M | Yes |
 
 **Justification for Order:** Finishing M0 + M1 ships the already-built server features end-to-end. M2 (Anomaly Detection) and M3 (Workload Prediction) establish deterministic statistical helpers with minimal quota burn. M4 (NL Analytics) and M5 (Report Generator) build directly on top of M2/M3 and existing analytics. M6 (`v18`) is isolated last because it requires a schema migration and desktop URL/domain capture changes.
