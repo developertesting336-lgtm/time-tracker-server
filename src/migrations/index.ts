@@ -552,6 +552,37 @@ export const MIGRATIONS: Migration[] = [
       SET timezone = 'Asia/Kolkata'
       WHERE id = 1 AND timezone = 'UTC' AND updated_by IS NULL;
     `
+  },
+  {
+    version: 17,
+    name: 'activity_category_rules',
+    // Note: runMigrations wraps each migration in a transaction, so CREATE INDEX (without CONCURRENTLY)
+    // acquires a SHARE lock on activity_segments while building idx_activity_segments_entry_id.
+    sql: `
+      CREATE TABLE IF NOT EXISTS activity_category_rules (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        target_type TEXT NOT NULL CHECK (target_type IN ('app')),
+        target_value TEXT NOT NULL,
+        category TEXT NOT NULL CHECK (category IN ('productive', 'neutral', 'unproductive')),
+        updated_by UUID REFERENCES users(id) ON DELETE SET NULL,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        UNIQUE (target_type, target_value)
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_activity_segments_entry_id
+        ON activity_segments(entry_id);
+
+      ALTER TABLE activity_category_rules ENABLE ROW LEVEL SECURITY;
+
+      DO $$ BEGIN
+        IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon') THEN
+          REVOKE ALL ON activity_category_rules FROM anon;
+        END IF;
+        IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticated') THEN
+          REVOKE ALL ON activity_category_rules FROM authenticated;
+        END IF;
+      END $$;
+    `
   }
 ]
 
