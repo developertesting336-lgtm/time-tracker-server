@@ -83,6 +83,9 @@ Pure TypeScript functions with zero Node/Electron dependencies so both Main and 
 | `time-tracker/src/shared/timeUtils.ts` | Elapsed time math (`computeLiveElapsedSeconds`), duration formatting, and epoch time helpers. |
 | `time-tracker/src/shared/recoveryUtils.ts` | Crash-recovery decision logic (`evaluateRecoveryState`) for unclosed timer sessions on app restart. |
 | `time-tracker/src/shared/activityUtils.ts` | Window-title sanitization, OS app-name normalization, junk-window filtering, and the 2-second minimum focus rule. |
+| `time-tracker/src/shared/analyticsUtils.ts` | Analytics date presets (`7d`/`30d`/`this_month`/`custom`), 92-day validation, duration/score formatting, and comparison picker helpers. |
+| `time-tracker/src/shared/attendanceFormat.ts` | Timezone-aware attendance formatting, status badges, and timezone dropdown helpers. |
+| `time-tracker/src/shared/ipcErrorUtils.ts` | `getIpcErrorMessage` helper stripping Electron's `"Error invoking remote method ..."` prefix. |
 
 ### Electron Main Process (`time-tracker/src/main/`)
 
@@ -106,6 +109,9 @@ Pure TypeScript functions with zero Node/Electron dependencies so both Main and 
 | `time-tracker/src/main/reportsService.ts` | Main-process client for Admin/Manager report endpoints (`/api/reports/*`). |
 | `time-tracker/src/main/usersService.ts` | Main-process client for Admin user management (`/api/users/*`, `/api/admins/users`, and default-password status/update). |
 | `time-tracker/src/main/superAdminService.ts` | Main-process client for Super Admin console (`/api/super-admin/*`, `/api/admins/*`). |
+| `time-tracker/src/main/services/attendanceService.ts` | Main-process client for Attendance Management (`/api/attendance/*`). |
+| `time-tracker/src/main/services/analyticsService.ts` | Main-process client for Advanced Admin Analytics (`/api/analytics/*`). |
+| `time-tracker/src/main/services/aiService.ts` | Main-process client for AI Daily Summary (`POST /api/ai/daily-summary`). |
 | `time-tracker/src/main/windowManager.ts` | Creates `BrowserWindow`, enforces dark background, handles close-to-tray, and sizes window by user role. |
 | `time-tracker/src/main/tray.ts` | System tray icon, live timer tooltip, context menu, and quit handling. |
 | `time-tracker/src/main/autoStart.ts` | Configures OS login auto-start (`--hidden` flag). |
@@ -115,7 +121,7 @@ Pure TypeScript functions with zero Node/Electron dependencies so both Main and 
 
 | File | Purpose |
 | :--- | :--- |
-| `time-tracker/src/preload/index.ts` | Exposes `window.api` (`timer`, `activity`, `system`, `projects`, `entries`, `auth`, `sync`, `input`, `reports`, `users`, `screenshots`, `diagnostics`) via `contextBridge`. |
+| `time-tracker/src/preload/index.ts` | Exposes `window.api` (`timer`, `activity`, `system`, `projects`, `entries`, `auth`, `sync`, `input`, `reports`, `users`, `screenshots`, `tasks`, `projectsAdmin`, `attendance`, `analytics`, `ai`, `diagnostics`) via `contextBridge`. |
 | `time-tracker/src/preload/index.d.ts` | TypeScript declarations for `Window.api` and all shared DTO types. |
 
 ### React Renderer (`time-tracker/src/renderer/src/`)
@@ -130,7 +136,9 @@ Pure TypeScript functions with zero Node/Electron dependencies so both Main and 
 | `pages/TimelinePage.tsx` | Chronological activity timeline with 2-second noise filtering. |
 | `pages/AccountPage.tsx` | Account info, server URL settings, password change, and sync status. |
 | `pages/LoginPage.tsx` & `AccountBlockedPage.tsx` | Two-panel login screen (no Advanced URL editor) and blocked-account notice screen. |
-| `pages/dashboard/OverviewView.tsx` & `ProjectsView.tsx` | Admin/Manager dashboard views using server-side search/filter/pagination (`admins:listUsers`), KPI summary cards, and project breakdowns. |
+| `pages/dashboard/OverviewView.tsx`, `ProjectsManageView.tsx`, `TasksView.tsx` | Admin/Manager dashboard views using server-side search/filter/pagination, KPI summary cards, project CRUD/members/breakdown, and task management. |
+| `pages/dashboard/AttendanceView.tsx` & `AttendanceDetailDrawer.tsx` | Admin Attendance sub-tab (`Daily`, `Monthly`, `Alerts`, `Schedule`) and right-side employee detail drawer with on-demand AI Daily Summary. |
+| `pages/dashboard/AnalyticsView.tsx` | Admin Analytics sub-tab (`Productivity`, `Workload`, `Overtime`, `Comparison`, `Weekly`, `Monthly`). |
 | `pages/superadmin/SuperAdminDashboard.tsx` & `SuperAdminModals.tsx` | Superadmin Control Center: admin oversight, cascade blocking, self-edit, default password management, and Audit Logs viewer. |
 | `pages/dashboard/ScreenshotModal.tsx` | Screen Surveillance modal: large preview, fullscreen overlay, horizontal thumbnail strip, capture, single/all delete, and download. |
 | `pages/dashboard/UserDetailsModal.tsx`, `CreateUserModal.tsx`, `EditUserModal.tsx`, `DeactivateUserModal.tsx` | Admin/Manager modals for inspecting user sessions and managing team accounts. |
@@ -156,7 +164,9 @@ Pure TypeScript functions with zero Node/Electron dependencies so both Main and 
 | `server/src/routes/adminsRoutes.ts` & `superAdminRoutes.ts` | `super_admin`-only (`requireExactRole('super_admin')`) admin management, cascade block/unblock, audit logs, and self-edit (`/api/super-admin/me*`). |
 | `server/src/routes/reportsRoutes.ts` | `/api/reports/*` summary, by-user, by-project, by-day, and user-details queries. |
 | `server/src/routes/screenshotsRoutes.ts` | `/api/screenshots/*` settings, consent, capture requests, JPEG upload, signed URLs, download, and single/bulk delete. |
-| `server/src/services/authService.ts`, `reportsService.ts`, `screenshotsService.ts`, `screenshotStorage.ts`, `superAdminService.ts` | Server business logic, shared user/stats listing, audit logging, cascade blocking, and Supabase/local screenshot storage. |
+| `server/src/routes/attendanceRoutes.ts`, `analyticsRoutes.ts`, `aiRoutes.ts`, `activityCategoryRoutes.ts` | `/api/attendance/*`, `/api/analytics/*` (including `/analytics/apps`), `/api/ai/*` (Daily Summary & App Classification), and `/api/activity/*` category rules. |
+| `server/src/constants/browserApps.ts` | Normalized browser process set (`BROWSER_APPS`) and `normalizeAppName` / `isBrowserApp` helpers. |
+| `server/src/services/authService.ts`, `reportsService.ts`, `screenshotsService.ts`, `screenshotStorage.ts`, `superAdminService.ts`, `attendanceService.ts`, `analyticsService.ts`, `aiProvider.ts`, `aiDailySummaryService.ts`, `aiAppClassificationService.ts`, `activityCategoryService.ts` | Server business logic, shared user/stats listing, audit logging, cascade blocking, Supabase/local screenshot storage, attendance/analytics queries, Gemini provider + quota, and auto app classification. |
 
 ---
 
@@ -176,8 +186,8 @@ Pure TypeScript functions with zero Node/Electron dependencies so both Main and 
   - `offline_screenshots`: Metadata for AES-256-GCM encrypted automatic screenshots queued while offline (`id`, `user_id`, `entry_id`, `captured_at`, `file_path`, `attempts`, `next_attempt_at`).
 
 ### Server PostgreSQL (`server/src/migrations/index.ts`)
-- Uses `schema_migrations` (`v1`–`v11`) with a PostgreSQL advisory lock so concurrent server instances never race on startup.
-- Core tables include `users`, `refresh_tokens`, `devices`, `projects`, `project_members`, `time_entries`, `activity_segments`, `input_buckets`, `admin_permissions`, `audit_logs`, `system_settings`, plus screenshot tables (`screenshots`, `screenshot_settings`, `screenshot_requests`, `screenshot_access_logs`).
+- Uses `schema_migrations` (`v1`–`v17`) with a PostgreSQL advisory lock so concurrent server instances never race on startup.
+- Core tables include `users`, `refresh_tokens`, `devices`, `projects`, `project_members`, `time_entries`, `activity_segments`, `input_buckets`, `admin_permissions`, `audit_logs`, `system_settings`, `tasks`, `task_sessions`, `attendance_schedules` (`v15`–`v16`), `activity_category_rules` (`v17`), plus screenshot tables (`screenshots`, `screenshot_settings`, `screenshot_requests`, `screenshot_access_logs`).
 - **Role & Auth Model (`v8`–`v11`):**
   - Roles: `super_admin`, `admin`, `manager`, `user` (renamed from `employee` in `v11`; input/JWT/cached-session compatibility aliases marked `TODO(remove-after-release)` map `'employee'` → `'user'`).
   - **Super Admin & Audit Logs (`v8`):** `super_admin` is gated by `ENABLE_SUPER_ADMIN=true` and `requireExactRole('super_admin')`; admins cannot view, edit, reset, block, or assign `super_admin`. Mutations write immutable rows to `audit_logs`.
@@ -208,6 +218,9 @@ All communication between React and Electron Main uses two patterns:
 | **Users** | `users:list`, `users:create`, `users:update`, `users:resetPassword` | Admin user management. |
 | **Input** | `input:getTodayTotals`, `input:getStatus`, `input:setEnabled` | Read/toggle opt-in keyboard/mouse activity counts. |
 | **Screenshots** | `screenshots:getSettings`, `screenshots:refreshSettings`, `screenshots:capture`, `screenshots:getScreenshots`, `screenshots:getScreenshotUrl`, `screenshots:deleteAll`, `screenshots:deleteOne`, `screenshots:download` | Screenshot settings, on-demand capture trigger, signed URLs, single/bulk delete, and main-process file download. |
+| **Attendance** | `attendance:getSchedule`, `attendance:updateSchedule`, `attendance:daily`, `attendance:monthly`, `attendance:alerts`, `attendance:alertsSummary` | Work schedule CRUD, daily/monthly attendance reports, and missing-attendance alerts (`admin`/`super_admin`). |
+| **Analytics** | `analytics:productivity`, `analytics:compare`, `analytics:workload`, `analytics:overtime`, `analytics:weekly`, `analytics:monthly` | Advanced Admin Analytics queries (`admin`/`super_admin`). |
+| **AI** | `ai:dailySummary` | On-demand AI Daily Summary (`POST /api/ai/daily-summary`, `admin`/`super_admin`). |
 
 ### One-Way & Push Channels
 
@@ -570,3 +583,66 @@ All attendance endpoints require `requireAuth` + `requireRole('super_admin', 'ad
 - Deactivated users (`is_active = false`) disappear from past attendance reports.
 - A user created later on the same local day can be flagged as `not_checked_in` / `absent` for that day.
 - Overnight shifts are unsupported (`start_time` must be earlier than `end_time`).
+
+---
+
+## 11. Advanced Admin Analytics
+
+### 1. Scope & Core Rules (`server/src/services/analyticsService.ts`)
+
+- **Roles:** Every `/api/analytics/*` endpoint uses `requireAuth` + `requireRole('super_admin', 'admin')` (`user` and `manager` get `403`).
+- **Assigned-scope enforcement:** Every endpoint (including `weekly` and `monthly`, even when `user_id` is omitted) applies `appendAssignedUserScopeCondition` for `admin` with `scope_mode = 'assigned'`; `compare` and `weekly` (`user_id`) also call `canAccessUserInAssignedScope`.
+- **User set:** All active users (`u.is_active = true AND u.status = 'active'`).
+- **Stopped entries only:** `t.status = 'stopped' AND t.ended_at IS NOT NULL` (active/running timers excluded).
+- **Account creation boundary:** Per-user metrics (`productivity`, `compare`, `workload`, `overtime`, `monthly`) select `(u.created_at AT TIME ZONE $tz)::date::text AS created_local_date` and skip days before `created_local_date` when computing absences and workload `expected_ms`.
+- **Date validation:** `resolveAnalyticsRange` requires `from` and `to` together (`400` if only one), defaults to the last 30 days in `schedule.timezone` when both are omitted, enforces `MAX_ANALYTICS_RANGE_DAYS = 92`, and converts to UTC bounds via `parseUtcDateRange(from, to, timezone)`. `MAX_ANALYTICS_LIMIT = 100`.
+- **Informational activity score (`computeInformationalActivityScore`):** Pure helper weighted over `input_buckets` (`click_count * 0.6 + key_count * 0.4`, target `30` weighted events/min, capped `0..100`, label `"Informational"`). Returns `null` when `hasInputData` is `false` or active duration is `0`; excluded from `avg_activity_score`. In `getAnalyticsWeekly`, `activeMs` uses `input_users_duration_ms` (only users with `input_buckets` rows in that week) so un-tracked users do not dilute the score.
+
+### 2. Endpoints (`server/src/routes/analyticsRoutes.ts`)
+
+| Method & Path | Roles | Purpose & Notes |
+| --- | --- | --- |
+| `GET /api/analytics/productivity` | `super_admin`, `admin` | Per-user tracked hours, entries, active days, overtime, and informational activity score (`sort`: `duration_desc`, `duration_asc`, `name_asc`). |
+| `GET /api/analytics/compare` | `super_admin`, `admin` | Side-by-side comparison of 2–10 (`MAX_COMPARE_USERS = 10`) active scoped users. |
+| `GET /api/analytics/workload` | `super_admin`, `admin` | Compares actual hours vs `expected_ms` (working days from `max(from, created_local_date)` up to `min(to, today)`). `total > expected_ms * 1.1` (`OVERLOAD_THRESHOLD_RATIO = 1.1`) → `'overloaded'`, else `'normal'`. |
+| `GET /api/analytics/overtime` | `super_admin`, `admin` | Per-user regular vs overtime hours using `computeDailyAttendanceFromAggregates` (off-days = `0`). |
+| `GET /api/analytics/weekly` | `super_admin`, `admin` | ISO week breakdown (`partial: true` when clipped by `[from, to]`), optional `user_id` filter. |
+| `GET /api/analytics/monthly` | `super_admin`, `admin` | Monthly trend buckets (`partial: true` when clipped) plus per-user `days_present`, `late_days`, `absences`, and `overtime_ms` (no activity score). |
+| `GET /api/analytics/apps` | `super_admin`, `admin` | Per-user app category time breakdown (see Section 13). |
+
+### 3. Desktop Main, Preload & Renderer (`time-tracker/`)
+
+- **Main & Preload:** `time-tracker/src/main/services/analyticsService.ts`, `index.ts` (`analytics:productivity`, `analytics:compare`, `analytics:workload`, `analytics:overtime`, `analytics:weekly`, `analytics:monthly`), exposed at `window.api.analytics`.
+- **Renderer:** `AnalyticsView.tsx` (admin sub-tab `"Analytics"` in `App.tsx`, `super_admin`/`admin` only) with Productivity, Workload, Overtime, Comparison (searchable multi-select picker, max 10, 300 ms debounce, no mount fetch), Weekly, and Monthly views, using `time-tracker/src/shared/analyticsUtils.ts`.
+
+---
+
+## 12. AI Daily Summary
+
+- **Provider (`server/src/services/aiProvider.ts`):** `AiTextProvider` interface with `GeminiAiProvider` calling the Gemini REST API via plain `fetch` (`AbortSignal.timeout(15_000)`, zero retries, `temperature: 0.2`, `maxOutputTokens: 300`). Requires `GEMINI_API_KEY` (sent in `x-goog-api-key` header only) and `GEMINI_MODEL` (no default model); returns `503` if missing, blocked, non-`STOP`, empty, or timed out. Never logs the API key, prompt, or summary.
+- **Global quota:** `consumeDailyAiQuota()` enforces an in-memory UTC-day cap (`AI_DAILY_MAX_CALLS`, default `200`, shared with AI app classification) and throws `503` when reached.
+- **Endpoint (`server/src/routes/aiRoutes.ts`, `server/src/services/aiDailySummaryService.ts`):**
+  - `POST /api/ai/daily-summary` (`{ user_id, date }`): `requireAuth` → `requireRole('super_admin', 'admin')` → per-admin `express-rate-limit` (`15/min` keyed by `req.user.id`) → `canAccessUserInAssignedScope` before DB user lookup (`403` for scoped admins on out-of-scope, missing, or inactive users).
+  - **Privacy:** Sends only aggregated metrics (never user name, email, ID, screenshots, window titles, or URLs); replaces the subject with `"the employee"`, sanitizes project names (strips control chars, caps at 60 chars), and marks JSON values as untrusted data. Includes `running_timer_excluded` when an open entry exists.
+  - **Caching & deduplication:** In-memory cache keyed by `user_id|date` (`5m` TTL for today, `24h` TTL for past dates; resets on Render restart) plus an in-flight promise map to deduplicate concurrent identical requests. Returns `{ summary, label: "AI-generated suggestion, not proof of productivity", model, generated_at, cached, data_basis }`.
+- **Desktop (`time-tracker/`):** `src/main/services/aiService.ts`, IPC `ai:dailySummary`, preload `window.api.ai.dailySummary`, and `AttendanceDetailDrawer.tsx` (opened from employee name `<button>` in `AttendanceView.tsx`; one-time session privacy confirmation, session cache, focus trap, Escape/backdrop close, stale-response guard).
+
+---
+
+## 13. AI-Powered Application Classification & Apps Analytics
+
+- **Migration `v17` (`server/src/migrations/index.ts`):** Creates `activity_category_rules (id, target_type CHECK ('app'), target_value, category CHECK ('productive'|'neutral'|'unproductive'), updated_by, updated_at, UNIQUE (target_type, target_value))` with RLS enabled and `idx_activity_segments_entry_id` on `activity_segments(entry_id)`.
+- **Browser precedence (`server/src/constants/browserApps.ts`):** `normalizeAppName` trims, lowercases, and strips `.exe`. Normalized browser processes (`msedge`, `chrome`, `firefox`, `brave`, `opera`, `safari`, etc.) are always treated as `'neutral'` at the application-process level without overwriting existing admin-defined rules.
+- **Rule Management (`server/src/routes/activityCategoryRoutes.ts`, `server/src/services/activityCategoryService.ts`):**
+  - `GET /api/activity/categories` (`super_admin`, `admin`, assigned-scope filtered): lists 90-day stopped-entry apps joined with `activity_category_rules`, returning `category: ActivityCategory | null` and `rule_exists: boolean`.
+  - `PUT /api/activity/categories` (`super_admin` only): manually upserts global rules and writes `audit_logs` (`activity.category.update`).
+  - `GET /api/activity/users/:id/summary` (`super_admin`, `admin`, assigned-scope checked): stopped entries only, clipped to `[from, to]`, keeps `unclassified_ms` (`rule_exists = false`) separate from `neutral_ms`.
+- **Automatic AI Classification (`POST /api/ai/app-category-suggestions` in `aiRoutes.ts`, `aiAppClassificationService.ts`):**
+  - `requireAuth` → `requireRole('super_admin', 'admin')` → per-admin rate limiter (`15/min`).
+  - Discovers distinct normalized `app_name` values from stopped-entry `activity_segments` (last 90 days, assigned-scope filtered), excludes apps with existing rules, classifies unruled browsers server-side as `'neutral'` without consuming AI quota, and sends only unruled non-browser normalized app names (never `window_title` or PII) to Gemini (5m batch cache + in-flight dedupe, shared 200/day quota).
+  - Validates AI JSON with Zod, drops unrequested apps, and persists only `'productive'|'neutral'|'unproductive'` predictions meeting `AI_APP_CONFIDENCE_THRESHOLD` (default `0.75`); low-confidence and `'unclassified'` apps stay without rules.
+  - Inserts via `ON CONFLICT (target_type, target_value) DO NOTHING RETURNING ...` and writes one `audit_logs` row per inserted rule (`activity.category.auto_classify` with `app_name`, `assigned_category`, `source`, `confidence`) inside the same DB transaction (`ROLLBACK` on audit failure).
+- **Apps Analytics (`GET /api/analytics/apps` in `analyticsRoutes.ts`, `analyticsService.ts`):**
+  - Paginates active scoped users first, then aggregates clipped stopped-entry `activity_segments` for that page using SQL gap-and-islands interval merging (`MAX(seg_end) OVER (...)`) per `(user_id, normalized_app)` to prevent overlapping-segment inflation.
+  - Applies browser-neutral read precedence (`CASE WHEN normalized_app = ANY($browsers) THEN 'neutral' ELSE r.category END`), keeps `unclassified_ms` separate from `neutral_ms`, never selects `window_title`, never invokes AI, and labels results `"Suggested categories, not proof of productivity"`.
+- **Known Limitation:** `v17` supports `target_type = 'app'` only; browser-tab (`domain` / `title_keyword`) classification and rule metadata columns require a future `v18` migration.
