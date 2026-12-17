@@ -1,5 +1,5 @@
 // server/src/services/attendanceLeaveHelper.ts
-// Single-query-per-range loaders for approved leave days and mandatory holidays.
+// Single-query-per-range loaders for approved leave days and holidays.
 
 import type pg from 'pg'
 import type { ApprovedLeaveContext } from './attendanceCalc.js'
@@ -48,8 +48,7 @@ export async function loadApprovedLeaveAndHolidaysForRange(
     pool.query<{ holiday_date: string }>(
       `SELECT holiday_date::text AS holiday_date
        FROM holidays
-       WHERE is_optional = false
-         AND holiday_date >= $1::date
+       WHERE holiday_date >= $1::date
          AND holiday_date <= $2::date`,
       [fromDate, toDate]
     )
@@ -84,7 +83,7 @@ export async function loadApprovedLeaveAndHolidaysForRange(
 }
 
 /**
- * Precedence: weekly-off > mandatory holiday > full-day leave > half-day leave > normal.
+ * Precedence: weekly-off > holiday > full-day leave > half-day leave > normal.
  * A holiday added after leave approval wins and the day is not counted as leave.
  */
 export function resolveDayLeaveAndHolidayContext(

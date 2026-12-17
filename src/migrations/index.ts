@@ -692,7 +692,6 @@ export const MIGRATIONS: Migration[] = [
         id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
         holiday_date DATE NOT NULL UNIQUE,
         name TEXT NOT NULL,
-        is_optional BOOLEAN NOT NULL DEFAULT false,
         created_by UUID REFERENCES users(id) ON DELETE SET NULL,
         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
       );

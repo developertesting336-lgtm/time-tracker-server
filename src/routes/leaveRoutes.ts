@@ -519,7 +519,6 @@ leaveRouter.post(
         await createHoliday({
           holiday_date: parsed.data.holiday_date,
           name: parsed.data.name,
-          is_optional: parsed.data.is_optional,
           actorId: req.user!.id
         })
       )

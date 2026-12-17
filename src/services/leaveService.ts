@@ -90,7 +90,6 @@ export interface HolidayItem {
   id: string
   holiday_date: string
   name: string
-  is_optional: boolean
   created_at: string
 }
 
@@ -2449,10 +2448,9 @@ export async function listHolidays(input?: {
     id: string
     holiday_date: string
     name: string
-    is_optional: boolean
     created_at: Date | string
   }>(
-    `SELECT id, holiday_date::text AS holiday_date, name, is_optional, created_at
+    `SELECT id, holiday_date::text AS holiday_date, name, created_at
      FROM holidays
      ${whereSql}
      ORDER BY holiday_date ASC`,
@@ -2464,7 +2462,6 @@ export async function listHolidays(input?: {
       id: r.id,
       holiday_date: r.holiday_date.slice(0, 10),
       name: r.name,
-      is_optional: r.is_optional,
       created_at: new Date(r.created_at).toISOString()
     }))
   }
@@ -2473,7 +2470,6 @@ export async function listHolidays(input?: {
 export async function createHoliday(input: {
   holiday_date: string
   name: string
-  is_optional: boolean
   actorId: string
 }): Promise<{ holiday: HolidayItem }> {
   const pool = requirePgPool()
@@ -2485,14 +2481,13 @@ export async function createHoliday(input: {
       id: string
       holiday_date: string
       name: string
-      is_optional: boolean
       created_at: Date | string
     }>(
-      `INSERT INTO holidays (holiday_date, name, is_optional, created_by)
-       VALUES ($1::date, $2, $3, $4)
+      `INSERT INTO holidays (holiday_date, name, created_by)
+       VALUES ($1::date, $2, $3)
        ON CONFLICT (holiday_date) DO NOTHING
-       RETURNING id, holiday_date::text AS holiday_date, name, is_optional, created_at`,
-      [input.holiday_date, input.name.trim(), input.is_optional, input.actorId]
+       RETURNING id, holiday_date::text AS holiday_date, name, created_at`,
+      [input.holiday_date, input.name.trim(), input.actorId]
     )
     if (res.rows.length === 0) {
       throw new LeaveServiceError(409, `A holiday already exists on ${input.holiday_date}`)
@@ -2504,8 +2499,7 @@ export async function createHoliday(input: {
       targetType: 'holiday',
       targetId: row.id,
       metadata: {
-        holiday_date: row.holiday_date.slice(0, 10),
-        is_optional: row.is_optional
+        holiday_date: row.holiday_date.slice(0, 10)
       },
       client
     })
@@ -2515,7 +2509,6 @@ export async function createHoliday(input: {
         id: row.id,
         holiday_date: row.holiday_date.slice(0, 10),
         name: row.name,
-        is_optional: row.is_optional,
         created_at: new Date(row.created_at).toISOString()
       }
     }

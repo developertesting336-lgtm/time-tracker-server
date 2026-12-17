@@ -36,7 +36,7 @@ describe('Phase 6 attendanceCalc + leave/holiday precedence', () => {
     expect(res.isLate).toBe(false)
   })
 
-  it('returns holiday for mandatory holiday and lets holiday win over approved leave', () => {
+  it('returns holiday for holiday and lets holiday win over approved leave', () => {
     const ctx = resolveDayLeaveAndHolidayContext('2026-12-25', true, 'u-1', {
       holidaySet: new Set(['2026-12-25']),
       leaveMap: new Map([
@@ -62,7 +62,7 @@ describe('Phase 6 attendanceCalc + leave/holiday precedence', () => {
       leaveDay: ctx.leaveDay,
       schedule: SCHEDULE
     })
-    // Tracked time on mandatory holiday keeps status='holiday', overtimeMs=0, totalDurationMs=tracked
+    // Tracked time on holiday keeps status='holiday', overtimeMs=0, totalDurationMs=tracked
     expect(res.status).toBe('holiday')
     expect(res.overtimeMs).toBe(0)
     expect(res.totalDurationMs).toBe(3 * 3600_000)
@@ -261,7 +261,7 @@ describePg('Phase 6 real-Postgres attendance & analytics leave/holiday joins', (
     }
   })
 
-  it('mandatory holiday added after leave approval wins in daily and monthly leave_days', async () => {
+  it('holiday added after leave approval wins in daily and monthly leave_days', async () => {
     const fx = await setupPhase6Fixture()
     try {
       const { applyLeave, approveLeave, createHoliday } = await import('../src/services/leaveService.js')
@@ -287,7 +287,6 @@ describePg('Phase 6 real-Postgres attendance & analytics leave/holiday joins', (
       await createHoliday({
         holiday_date: fx.day1,
         name: 'Emergency Holiday',
-        is_optional: false,
         actorId: fx.adminId
       })
 
@@ -310,45 +309,6 @@ describePg('Phase 6 real-Postgres attendance & analytics leave/holiday joins', (
         offset: 0
       })
       expect(monthly.items.find((i) => i.user_id === fx.userId)?.leave_days?.sick).toBe(0)
-    } finally {
-      await fx.cleanup()
-    }
-  })
-
-  it('optional holiday does not change expected hours or absent alerts', async () => {
-    const fx = await setupPhase6Fixture()
-    try {
-      const { createHoliday } = await import('../src/services/leaveService.js')
-      const { getAttendanceAlerts } = await import('../src/services/attendanceService.js')
-      const { getAnalyticsWorkload } = await import('../src/services/analyticsService.js')
-
-      await createHoliday({
-        holiday_date: fx.day1,
-        name: 'Optional Festival',
-        is_optional: true,
-        actorId: fx.adminId
-      })
-
-      const alerts = await getAttendanceAlerts({
-        viewerId: fx.adminId,
-        viewerRole: 'super_admin',
-        viewerScopeMode: 'all',
-        date: fx.day1,
-        limit: 50,
-        offset: 0
-      })
-      expect(alerts.items.some((a) => a.user_id === fx.userId && a.reason === 'absent')).toBe(true)
-
-      const wl = await getAnalyticsWorkload({
-        viewerId: fx.adminId,
-        viewerRole: 'super_admin',
-        viewerScopeMode: 'all',
-        from: fx.day1,
-        to: fx.day1,
-        limit: 50,
-        offset: 0
-      })
-      expect(wl.items.find((i) => i.user_id === fx.userId)?.expected_ms).toBe(28_800_000)
     } finally {
       await fx.cleanup()
     }

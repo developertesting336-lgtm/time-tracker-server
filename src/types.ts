@@ -428,8 +428,7 @@ export const RolloverLeaveYearSchema = z
 
 export const CreateHolidaySchema = z.object({
   holiday_date: DateOnlyStringSchema,
-  name: z.string().trim().min(1, 'Holiday name is required').max(120),
-  is_optional: z.boolean().default(false)
+  name: z.string().trim().min(1, 'Holiday name is required').max(120)
 })
 
 export const LeaveListQuerySchema = z.object({
