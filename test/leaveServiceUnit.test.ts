@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import pg from 'pg'
 import { computeLeaveDays, LeaveServiceError } from '../src/services/leaveService.js'
 
@@ -745,6 +745,272 @@ describePg('leaveService real-Postgres concurrency', () => {
         expect(bal2027.used).toBe(2)
         expect(bal2027.remaining).toBe(10)
       } finally {
+        await fx.cleanup()
+      }
+    })
+
+    it('holiday delete: dry_run and commit count spanning leave_requests, leave rows stay unchanged, and attendance stops showing holiday', async () => {
+      vi.useFakeTimers({ now: new Date('2026-12-17T06:00:00Z'), toFake: ['Date'] })
+      const fx = await setupPgFixture()
+      try {
+        const {
+          createHoliday,
+          applyLeave,
+          approveLeave,
+          deleteHoliday
+        } = await import('../src/services/leaveService.js')
+        const { getDailyAttendance } = await import('../src/services/attendanceService.js')
+
+        // 2026-12-16 is Wednesday (past weekday within 7-day sick backdate limit)
+        const created = await createHoliday({
+          holiday_date: '2026-12-16',
+          name: 'Midweek Holiday',
+          actorId: fx.adminId
+        })
+        const holId = created.holiday!.id
+
+        const sickTypeRes = await fx.pool.query<{ id: string }>(
+          `SELECT id FROM leave_types WHERE code = 'sick'`
+        )
+        const sickId = sickTypeRes.rows[0].id
+        await fx.pool.query(`UPDATE users SET created_at = '2026-12-01T00:00:00Z' WHERE id = $1`, [
+          fx.inUserId
+        ])
+
+        // User 1 applies sick leave spanning 2026-12-15..2026-12-17 (holiday has NO leave_request_days row)
+        const applied = await applyLeave({
+          userId: fx.inUserId,
+          leaveTypeId: sickId,
+          startDate: '2026-12-15',
+          endDate: '2026-12-17',
+          startHalf: 'full',
+          endHalf: 'full',
+          reason: 'Trip'
+        })
+        await approveLeave({
+          requestId: applied.request.id,
+          actorId: fx.adminId,
+          actorRole: 'super_admin',
+          actorScopeMode: 'all'
+        })
+
+        // Verify attendance on 2026-12-16 is holiday before deletion
+        const beforeDaily = await getDailyAttendance({
+          viewerId: fx.adminId,
+          viewerRole: 'super_admin',
+          viewerScopeMode: 'all',
+          date: '2026-12-16',
+          limit: 50,
+          offset: 0
+        })
+        expect(beforeDaily.items.find((i) => i.user_id === fx.inUserId)?.status).toBe('holiday')
+
+        // Dry run delete
+        const dry = await deleteHoliday({ holidayId: holId, dry_run: true, actorId: fx.adminId })
+        expect(dry).toEqual({
+          dry_run: true,
+          id: holId,
+          affected_leave_requests: 1,
+          affected_users: 1
+        })
+
+        // Commit delete
+        const committed = await deleteHoliday({
+          holidayId: holId,
+          dry_run: false,
+          actorId: fx.adminId
+        })
+        expect(committed).toEqual({
+          deleted: true,
+          id: holId,
+          affected_leave_requests: 1,
+          affected_users: 1
+        })
+
+        // Leave request & leave_request_days remain unchanged (total_days=2.0, 2 rows)
+        const reqRow = await fx.pool.query<{ total_days: string; status: string }>(
+          `SELECT total_days, status FROM leave_requests WHERE id = $1`,
+          [applied.request.id]
+        )
+        expect(Number(reqRow.rows[0].total_days)).toBe(2)
+        expect(reqRow.rows[0].status).toBe('approved')
+
+        const daysRes = await fx.pool.query<{ cnt: string }>(
+          `SELECT COUNT(*)::text AS cnt FROM leave_request_days WHERE request_id = $1`,
+          [applied.request.id]
+        )
+        expect(Number(daysRes.rows[0].cnt)).toBe(2)
+
+        // Attendance on 2026-12-16 no longer shows holiday
+        const afterDaily = await getDailyAttendance({
+          viewerId: fx.adminId,
+          viewerRole: 'super_admin',
+          viewerScopeMode: 'all',
+          date: '2026-12-16',
+          limit: 50,
+          offset: 0
+        })
+        expect(afterDaily.items.find((i) => i.user_id === fx.inUserId)?.status).not.toBe('holiday')
+      } finally {
+        vi.useRealTimers()
+        await fx.pool.query(`DELETE FROM holidays WHERE holiday_date = '2026-12-16'::date`).catch(() => {})
+        await fx.cleanup()
+      }
+    })
+
+    it('holiday update: moving date reports old spanning + new leave_request_days, name-only edit returns 0, duplicate date returns 409', async () => {
+      const fx = await setupPgFixture()
+      try {
+        const {
+          createHoliday,
+          applyLeave,
+          approveLeave,
+          updateHoliday
+        } = await import('../src/services/leaveService.js')
+
+        // 2026-12-28 (Mon), 2026-12-29 (Tue), 2026-12-30 (Wed), 2026-12-31 (Thu)
+        const h1 = await createHoliday({
+          holiday_date: '2026-12-29',
+          name: 'Original Holiday',
+          actorId: fx.adminId
+        })
+        await createHoliday({
+          holiday_date: '2026-12-25',
+          name: 'Existing Holiday',
+          actorId: fx.adminId
+        })
+
+        // Leave spanning 2026-12-28..2026-12-30 (spans old date 2026-12-29)
+        const r1 = await applyLeave({
+          userId: fx.inUserId,
+          leaveTypeId: fx.casualId,
+          startDate: '2026-12-28',
+          endDate: '2026-12-30',
+          startHalf: 'full',
+          endHalf: 'full',
+          reason: 'Old date leave'
+        })
+        await approveLeave({
+          requestId: r1.request.id,
+          actorId: fx.adminId,
+          actorRole: 'super_admin',
+          actorScopeMode: 'all'
+        })
+
+        // Leave on new date 2026-12-31 (has leave_request_days row)
+        const r2 = await applyLeave({
+          userId: fx.outUserId,
+          leaveTypeId: fx.casualId,
+          startDate: '2026-12-31',
+          endDate: '2026-12-31',
+          startHalf: 'full',
+          endHalf: 'full',
+          reason: 'New date leave'
+        })
+        await approveLeave({
+          requestId: r2.request.id,
+          actorId: fx.adminId,
+          actorRole: 'super_admin',
+          actorScopeMode: 'all'
+        })
+
+        // Name-only edit -> 0 affected
+        const nameOnly = await updateHoliday({
+          holidayId: h1.holiday!.id,
+          holiday_date: '2026-12-29',
+          name: 'Renamed Holiday',
+          actorId: fx.adminId
+        })
+        expect(nameOnly.affected_leave_requests).toBe(0)
+        expect(nameOnly.affected_users).toBe(0)
+        expect(nameOnly.holiday?.name).toBe('Renamed Holiday')
+
+        // Duplicate date -> 409
+        await expect(
+          updateHoliday({
+            holidayId: h1.holiday!.id,
+            holiday_date: '2026-12-25',
+            name: 'Collision',
+            actorId: fx.adminId
+          })
+        ).rejects.toMatchObject({ status: 409 })
+
+        // Move date 2026-12-29 -> 2026-12-31: dry_run and commit
+        const moveDry = await updateHoliday({
+          holidayId: h1.holiday!.id,
+          holiday_date: '2026-12-31',
+          name: 'Moved Holiday',
+          dry_run: true,
+          actorId: fx.adminId
+        })
+        expect(moveDry.dry_run).toBe(true)
+        expect(moveDry.old_date_affected_leave_requests).toBe(1)
+        expect(moveDry.old_date_affected_users).toBe(1)
+        expect(moveDry.new_date_affected_leave_requests).toBe(1)
+        expect(moveDry.new_date_affected_users).toBe(1)
+        expect(moveDry.affected_leave_requests).toBe(2)
+        expect(moveDry.affected_users).toBe(2)
+
+        const moveCommit = await updateHoliday({
+          holidayId: h1.holiday!.id,
+          holiday_date: '2026-12-31',
+          name: 'Moved Holiday',
+          dry_run: false,
+          actorId: fx.adminId
+        })
+        expect(moveCommit.holiday?.holiday_date).toBe('2026-12-31')
+        expect(moveCommit.affected_leave_requests).toBe(2)
+        expect(moveCommit.affected_users).toBe(2)
+      } finally {
+        await fx.pool
+          .query(`DELETE FROM holidays WHERE holiday_date IN ('2026-12-25'::date, '2026-12-29'::date, '2026-12-31'::date)`)
+          .catch(() => {})
+        await fx.cleanup()
+      }
+    })
+
+    it('holiday range create: inserts all dates atomically and rolls back with 409 if any date overlaps', async () => {
+      const fx = await setupPgFixture()
+      try {
+        const { createHoliday, listHolidays } = await import('../src/services/leaveService.js')
+
+        await createHoliday({
+          holiday_date: '2026-09-02',
+          name: 'Existing Day',
+          actorId: fx.adminId
+        })
+
+        // Overlapping range 2026-09-01..2026-09-03 -> 409 and nothing created
+        await expect(
+          createHoliday({
+            start_date: '2026-09-01',
+            end_date: '2026-09-03',
+            name: 'Festival',
+            actorId: fx.adminId
+          })
+        ).rejects.toMatchObject({ status: 409 })
+
+        const afterOverlap = await listHolidays({ year: 2026 })
+        const septDates = afterOverlap.items.map((h) => h.holiday_date).filter((d) => d.startsWith('2026-09-'))
+        expect(septDates).toEqual(['2026-09-02'])
+
+        // Non-overlapping range 2026-09-10..2026-09-12 -> 3 rows created
+        const okRange = await createHoliday({
+          start_date: '2026-09-10',
+          end_date: '2026-09-12',
+          name: 'Autumn Break',
+          actorId: fx.adminId
+        })
+        expect(okRange.holidays).toHaveLength(3)
+        expect(okRange.holidays?.map((h) => h.holiday_date)).toEqual([
+          '2026-09-10',
+          '2026-09-11',
+          '2026-09-12'
+        ])
+      } finally {
+        await fx.pool
+          .query(`DELETE FROM holidays WHERE holiday_date >= '2026-09-01'::date AND holiday_date <= '2026-09-30'::date`)
+          .catch(() => {})
         await fx.cleanup()
       }
     })

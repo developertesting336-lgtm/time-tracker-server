@@ -25,6 +25,7 @@ import {
   previewLeave,
   rejectLeave,
   rolloverLeaveYear,
+  updateHoliday,
   updateLeavePolicy
 } from '../services/leaveService.js'
 import {
@@ -37,6 +38,7 @@ import {
   ReviewLeaveSchema,
   RolloverLeaveYearSchema,
   TeamBalancesQuerySchema,
+  UpdateHolidaySchema,
   UpdateLeavePolicySchema
 } from '../types.js'
 
@@ -518,12 +520,46 @@ leaveRouter.post(
       res.status(201).json(
         await createHoliday({
           holiday_date: parsed.data.holiday_date,
+          start_date: parsed.data.start_date,
+          end_date: parsed.data.end_date,
           name: parsed.data.name,
           actorId: req.user!.id
         })
       )
     } catch (err) {
       handleLeaveError(res, 'POST /holidays', err)
+    }
+  }
+)
+
+leaveRouter.patch(
+  '/holidays/:id',
+  requireAuth,
+  requireRole('super_admin', 'admin'),
+  async (req: AuthenticatedRequest, res: Response) => {
+    if (!guardPostgres(res)) return
+    const idCheck = UuidSchema.safeParse(req.params.id)
+    if (!idCheck.success) {
+      res.status(400).json({ error: 'Invalid holiday ID' })
+      return
+    }
+    const parsed = UpdateHolidaySchema.safeParse(req.body)
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid holiday payload' })
+      return
+    }
+    try {
+      res.json(
+        await updateHoliday({
+          holidayId: idCheck.data,
+          holiday_date: parsed.data.holiday_date,
+          name: parsed.data.name,
+          dry_run: parsed.data.dry_run,
+          actorId: req.user!.id
+        })
+      )
+    } catch (err) {
+      handleLeaveError(res, 'PATCH /holidays/:id', err)
     }
   }
 )
@@ -539,8 +575,15 @@ leaveRouter.delete(
       res.status(400).json({ error: 'Invalid holiday ID' })
       return
     }
+    const dryRun = req.query.dry_run === 'true'
     try {
-      res.json(await deleteHoliday({ holidayId: idCheck.data, actorId: req.user!.id }))
+      res.json(
+        await deleteHoliday({
+          holidayId: idCheck.data,
+          dry_run: dryRun,
+          actorId: req.user!.id
+        })
+      )
     } catch (err) {
       handleLeaveError(res, 'DELETE /holidays/:id', err)
     }

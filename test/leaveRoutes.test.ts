@@ -1367,4 +1367,74 @@ describe('leaveRoutes', () => {
     // Only COUNT and PAGE queries ran; balances query was skipped
     expect(mockQuery).toHaveBeenCalledTimes(2)
   })
+
+  it('POST /api/holidays validates single vs range, max 31 days, and rejects manager/user with 403', async () => {
+    currentAuthUser.role = 'manager'
+    const mgrRes = await request(app)
+      .post('/api/holidays')
+      .send({ holiday_date: '2026-12-25', name: 'Christmas' })
+    expect(mgrRes.status).toBe(403)
+
+    currentAuthUser.role = 'admin'
+    const bothRes = await request(app)
+      .post('/api/holidays')
+      .send({
+        holiday_date: '2026-12-25',
+        start_date: '2026-12-25',
+        end_date: '2026-12-26',
+        name: 'Conflict'
+      })
+    expect(bothRes.status).toBe(400)
+
+    const neitherRes = await request(app).post('/api/holidays').send({ name: 'Missing dates' })
+    expect(neitherRes.status).toBe(400)
+
+    const invertedRes = await request(app)
+      .post('/api/holidays')
+      .send({ start_date: '2026-12-26', end_date: '2026-12-25', name: 'Inverted' })
+    expect(invertedRes.status).toBe(400)
+
+    const tooLongRes = await request(app)
+      .post('/api/holidays')
+      .send({ start_date: '2026-01-01', end_date: '2026-02-05', name: 'Too long' })
+    expect(tooLongRes.status).toBe(400)
+  })
+
+  it('PATCH /api/holidays/:id and DELETE /api/holidays/:id support role checks, validation, and dry_run', async () => {
+    const HOL_ID = '44444444-4444-4444-8444-444444444444'
+    currentAuthUser.role = 'manager'
+    const mgrPatch = await request(app)
+      .patch(`/api/holidays/${HOL_ID}`)
+      .send({ holiday_date: '2026-12-25', name: 'Christmas' })
+    expect(mgrPatch.status).toBe(403)
+
+    currentAuthUser.role = 'user'
+    const userPatch = await request(app)
+      .patch(`/api/holidays/${HOL_ID}`)
+      .send({ holiday_date: '2026-12-25', name: 'Christmas' })
+    expect(userPatch.status).toBe(403)
+
+    currentAuthUser.role = 'admin'
+    const badId = await request(app)
+      .patch('/api/holidays/not-a-uuid')
+      .send({ holiday_date: '2026-12-25', name: 'Christmas' })
+    expect(badId.status).toBe(400)
+
+    resetClientMock()
+    mockClientQuery
+      .mockResolvedValueOnce({}) // BEGIN
+      .mockResolvedValueOnce({
+        rows: [{ id: HOL_ID, holiday_date: '2026-12-25', name: 'Old', created_at: '2026-01-01' }]
+      })
+      .mockResolvedValueOnce({ rows: [{ id: 'r1', user_id: 'u1' }] }) // countLeaveRequestsSpanningDate
+      .mockResolvedValueOnce({}) // ROLLBACK
+    const delDry = await request(app).delete(`/api/holidays/${HOL_ID}?dry_run=true`)
+    expect(delDry.status).toBe(200)
+    expect(delDry.body).toEqual({
+      dry_run: true,
+      id: HOL_ID,
+      affected_leave_requests: 1,
+      affected_users: 1
+    })
+  })
 })

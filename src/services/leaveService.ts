@@ -2467,39 +2467,300 @@ export async function listHolidays(input?: {
   }
 }
 
+function enumerateDatesRange(startDate: string, endDate: string): string[] {
+  const start = parseDateOnlyUtc(startDate)
+  const end = parseDateOnlyUtc(endDate)
+  if (end.getTime() < start.getTime()) {
+    throw new LeaveServiceError(400, 'end_date must be on or after start_date')
+  }
+  const days: string[] = []
+  for (let ms = start.getTime(); ms <= end.getTime(); ms += 86_400_000) {
+    days.push(new Date(ms).toISOString().slice(0, 10))
+  }
+  if (days.length > 31) {
+    throw new LeaveServiceError(400, 'Holiday range cannot exceed 31 days')
+  }
+  return days
+}
+
+async function countLeaveRequestsSpanningDate(
+  client: pg.PoolClient,
+  dateStr: string
+): Promise<{ affected_leave_requests: number; affected_users: number; user_ids: string[] }> {
+  const res = await client.query<{ id: string; user_id: string }>(
+    `SELECT id, user_id
+     FROM leave_requests
+     WHERE status IN ('approved', 'pending')
+       AND start_date <= $1::date
+       AND end_date >= $1::date`,
+    [dateStr]
+  )
+  const userIds = Array.from(new Set(res.rows.map((r) => r.user_id)))
+  return {
+    affected_leave_requests: res.rows.length,
+    affected_users: userIds.length,
+    user_ids: userIds
+  }
+}
+
+async function countLeaveRequestDaysOnDate(
+  client: pg.PoolClient,
+  dateStr: string
+): Promise<{ affected_leave_requests: number; affected_users: number; user_ids: string[] }> {
+  const res = await client.query<{ request_id: string; user_id: string }>(
+    `SELECT DISTINCT d.request_id, d.user_id
+     FROM leave_request_days d
+     INNER JOIN leave_requests r ON r.id = d.request_id
+     WHERE r.status IN ('approved', 'pending')
+       AND d.leave_date = $1::date`,
+    [dateStr]
+  )
+  const userIds = Array.from(new Set(res.rows.map((r) => r.user_id)))
+  return {
+    affected_leave_requests: res.rows.length,
+    affected_users: userIds.length,
+    user_ids: userIds
+  }
+}
+
 export async function createHoliday(input: {
-  holiday_date: string
+  holiday_date?: string
+  start_date?: string
+  end_date?: string
   name: string
   actorId: string
-}): Promise<{ holiday: HolidayItem }> {
+}): Promise<{ holiday?: HolidayItem; holidays?: HolidayItem[] }> {
   const pool = requirePgPool()
-  parseDateOnlyUtc(input.holiday_date)
+  const cleanName = input.name.trim()
+  if (!cleanName) {
+    throw new LeaveServiceError(400, 'Holiday name is required')
+  }
+
+  const hasSingle = input.holiday_date !== undefined
+  const hasRange = input.start_date !== undefined || input.end_date !== undefined
+  if (hasSingle && hasRange) {
+    throw new LeaveServiceError(400, 'Provide either holiday_date or start_date/end_date, not both')
+  }
+  if (!hasSingle && (!input.start_date || !input.end_date)) {
+    throw new LeaveServiceError(400, 'Provide holiday_date or both start_date and end_date')
+  }
+
+  if (hasSingle) {
+    parseDateOnlyUtc(input.holiday_date!)
+    const client = await pool.connect()
+    try {
+      await client.query('BEGIN')
+      const res = await client.query<{
+        id: string
+        holiday_date: string
+        name: string
+        created_at: Date | string
+      }>(
+        `INSERT INTO holidays (holiday_date, name, created_by)
+         VALUES ($1::date, $2, $3)
+         ON CONFLICT (holiday_date) DO NOTHING
+         RETURNING id, holiday_date::text AS holiday_date, name, created_at`,
+        [input.holiday_date, cleanName, input.actorId]
+      )
+      if (res.rows.length === 0) {
+        throw new LeaveServiceError(409, `A holiday already exists on ${input.holiday_date}`)
+      }
+      const row = res.rows[0]
+      await recordAuditLog({
+        actorId: input.actorId,
+        action: 'holiday.create',
+        targetType: 'holiday',
+        targetId: row.id,
+        metadata: {
+          holiday_date: row.holiday_date.slice(0, 10)
+        },
+        client
+      })
+      await client.query('COMMIT')
+      return {
+        holiday: {
+          id: row.id,
+          holiday_date: row.holiday_date.slice(0, 10),
+          name: row.name,
+          created_at: new Date(row.created_at).toISOString()
+        }
+      }
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => {})
+      throw err
+    } finally {
+      client.release()
+    }
+  }
+
+  const dates = enumerateDatesRange(input.start_date!, input.end_date!)
   const client = await pool.connect()
   try {
     await client.query('BEGIN')
-    const res = await client.query<{
+    const existingRes = await client.query<{ holiday_date: string }>(
+      `SELECT holiday_date::text AS holiday_date
+       FROM holidays
+       WHERE holiday_date = ANY($1::date[])
+       ORDER BY holiday_date ASC`,
+      [dates]
+    )
+    if (existingRes.rows.length > 0) {
+      const conflicts = existingRes.rows.map((r) => r.holiday_date.slice(0, 10))
+      throw new LeaveServiceError(409, `Holidays already exist on: ${conflicts.join(', ')}`)
+    }
+
+    const insertRes = await client.query<{
       id: string
       holiday_date: string
       name: string
       created_at: Date | string
     }>(
       `INSERT INTO holidays (holiday_date, name, created_by)
-       VALUES ($1::date, $2, $3)
-       ON CONFLICT (holiday_date) DO NOTHING
+       SELECT d::date, $2, $3
+       FROM unnest($1::text[]) AS d
        RETURNING id, holiday_date::text AS holiday_date, name, created_at`,
-      [input.holiday_date, input.name.trim(), input.actorId]
+      [dates, cleanName, input.actorId]
     )
-    if (res.rows.length === 0) {
-      throw new LeaveServiceError(409, `A holiday already exists on ${input.holiday_date}`)
-    }
-    const row = res.rows[0]
+
+    const items = insertRes.rows.map((row) => ({
+      id: row.id,
+      holiday_date: row.holiday_date.slice(0, 10),
+      name: row.name,
+      created_at: new Date(row.created_at).toISOString()
+    }))
+
     await recordAuditLog({
       actorId: input.actorId,
       action: 'holiday.create',
       targetType: 'holiday',
+      targetId: items[0].id,
+      metadata: {
+        count: items.length,
+        start_date: dates[0],
+        end_date: dates[dates.length - 1]
+      },
+      client
+    })
+    await client.query('COMMIT')
+    return { holidays: items }
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {})
+    throw err
+  } finally {
+    client.release()
+  }
+}
+
+export interface HolidayImpactSummary {
+  affected_leave_requests: number
+  affected_users: number
+  old_date_affected_leave_requests: number
+  old_date_affected_users: number
+  new_date_affected_leave_requests: number
+  new_date_affected_users: number
+}
+
+export async function updateHoliday(input: {
+  holidayId: string
+  holiday_date: string
+  name: string
+  dry_run?: boolean
+  actorId: string
+}): Promise<
+  HolidayImpactSummary & {
+    dry_run?: boolean
+    id?: string
+    holiday?: HolidayItem
+  }
+> {
+  const pool = requirePgPool()
+  const cleanName = input.name.trim()
+  if (!cleanName) {
+    throw new LeaveServiceError(400, 'Holiday name is required')
+  }
+  parseDateOnlyUtc(input.holiday_date)
+
+  const client = await pool.connect()
+  try {
+    await client.query('BEGIN')
+    const existingRes = await client.query<{
+      id: string
+      holiday_date: string
+      name: string
+      created_at: Date | string
+    }>(
+      `SELECT id, holiday_date::text AS holiday_date, name, created_at
+       FROM holidays
+       WHERE id = $1
+       FOR UPDATE`,
+      [input.holidayId]
+    )
+    if (existingRes.rows.length === 0) {
+      throw new LeaveServiceError(404, 'Holiday not found')
+    }
+    const existing = existingRes.rows[0]
+    const oldDate = existing.holiday_date.slice(0, 10)
+    const newDate = input.holiday_date
+    const dateChanged = oldDate !== newDate
+
+    if (dateChanged) {
+      const dupRes = await client.query<{ id: string }>(
+        `SELECT id FROM holidays WHERE holiday_date = $1::date AND id <> $2`,
+        [newDate, input.holidayId]
+      )
+      if (dupRes.rows.length > 0) {
+        throw new LeaveServiceError(409, `A holiday already exists on ${newDate}`)
+      }
+    }
+
+    let oldImpact = { affected_leave_requests: 0, affected_users: 0, user_ids: [] as string[] }
+    let newImpact = { affected_leave_requests: 0, affected_users: 0, user_ids: [] as string[] }
+    if (dateChanged) {
+      oldImpact = await countLeaveRequestsSpanningDate(client, oldDate)
+      newImpact = await countLeaveRequestDaysOnDate(client, newDate)
+    }
+
+    const distinctUsers = new Set([...oldImpact.user_ids, ...newImpact.user_ids])
+    const summary: HolidayImpactSummary = {
+      affected_leave_requests:
+        oldImpact.affected_leave_requests + newImpact.affected_leave_requests,
+      affected_users: distinctUsers.size,
+      old_date_affected_leave_requests: oldImpact.affected_leave_requests,
+      old_date_affected_users: oldImpact.affected_users,
+      new_date_affected_leave_requests: newImpact.affected_leave_requests,
+      new_date_affected_users: newImpact.affected_users
+    }
+
+    if (input.dry_run) {
+      await client.query('ROLLBACK')
+      return {
+        dry_run: true,
+        id: input.holidayId,
+        ...summary
+      }
+    }
+
+    const updateRes = await client.query<{
+      id: string
+      holiday_date: string
+      name: string
+      created_at: Date | string
+    }>(
+      `UPDATE holidays
+       SET holiday_date = $1::date, name = $2
+       WHERE id = $3
+       RETURNING id, holiday_date::text AS holiday_date, name, created_at`,
+      [newDate, cleanName, input.holidayId]
+    )
+    const row = updateRes.rows[0]
+    await recordAuditLog({
+      actorId: input.actorId,
+      action: 'holiday.update',
+      targetType: 'holiday',
       targetId: row.id,
       metadata: {
-        holiday_date: row.holiday_date.slice(0, 10)
+        holiday_date: row.holiday_date.slice(0, 10),
+        name: row.name
       },
       client
     })
@@ -2510,7 +2771,8 @@ export async function createHoliday(input: {
         holiday_date: row.holiday_date.slice(0, 10),
         name: row.name,
         created_at: new Date(row.created_at).toISOString()
-      }
+      },
+      ...summary
     }
   } catch (err) {
     await client.query('ROLLBACK').catch(() => {})
@@ -2522,31 +2784,60 @@ export async function createHoliday(input: {
 
 export async function deleteHoliday(input: {
   holidayId: string
+  dry_run?: boolean
   actorId: string
-}): Promise<{ deleted: true; id: string }> {
+}): Promise<{
+  dry_run?: boolean
+  deleted?: true
+  id: string
+  affected_leave_requests: number
+  affected_users: number
+}> {
   const pool = requirePgPool()
   const client = await pool.connect()
   try {
     await client.query('BEGIN')
-    const delRes = await client.query<{ id: string; holiday_date: string }>(
-      `DELETE FROM holidays WHERE id = $1 RETURNING id, holiday_date::text AS holiday_date`,
+    const existingRes = await client.query<{ id: string; holiday_date: string }>(
+      `SELECT id, holiday_date::text AS holiday_date
+       FROM holidays
+       WHERE id = $1
+       FOR UPDATE`,
       [input.holidayId]
     )
-    if (delRes.rows.length === 0) {
+    if (existingRes.rows.length === 0) {
       throw new LeaveServiceError(404, 'Holiday not found')
     }
+    const holidayDate = existingRes.rows[0].holiday_date.slice(0, 10)
+    const impact = await countLeaveRequestsSpanningDate(client, holidayDate)
+
+    if (input.dry_run) {
+      await client.query('ROLLBACK')
+      return {
+        dry_run: true,
+        id: input.holidayId,
+        affected_leave_requests: impact.affected_leave_requests,
+        affected_users: impact.affected_users
+      }
+    }
+
+    await client.query(`DELETE FROM holidays WHERE id = $1`, [input.holidayId])
     await recordAuditLog({
       actorId: input.actorId,
       action: 'holiday.delete',
       targetType: 'holiday',
-      targetId: delRes.rows[0].id,
+      targetId: input.holidayId,
       metadata: {
-        holiday_date: delRes.rows[0].holiday_date.slice(0, 10)
+        holiday_date: holidayDate
       },
       client
     })
     await client.query('COMMIT')
-    return { deleted: true, id: input.holidayId }
+    return {
+      deleted: true,
+      id: input.holidayId,
+      affected_leave_requests: impact.affected_leave_requests,
+      affected_users: impact.affected_users
+    }
   } catch (err) {
     await client.query('ROLLBACK').catch(() => {})
     throw err

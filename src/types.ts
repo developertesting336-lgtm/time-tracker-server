@@ -426,9 +426,59 @@ export const RolloverLeaveYearSchema = z
     path: ['to_year']
   })
 
-export const CreateHolidaySchema = z.object({
+export const CreateHolidaySchema = z
+  .object({
+    holiday_date: DateOnlyStringSchema.optional(),
+    start_date: DateOnlyStringSchema.optional(),
+    end_date: DateOnlyStringSchema.optional(),
+    name: z.string().trim().min(1, 'Holiday name is required').max(120)
+  })
+  .superRefine((val, ctx) => {
+    const hasSingle = val.holiday_date !== undefined
+    const hasStart = val.start_date !== undefined
+    const hasEnd = val.end_date !== undefined
+    const hasRange = hasStart || hasEnd
+
+    if (hasSingle && hasRange) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'Provide either holiday_date or start_date/end_date, not both'
+      })
+      return
+    }
+    if (!hasSingle && (!hasStart || !hasEnd)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'Provide holiday_date or both start_date and end_date'
+      })
+      return
+    }
+    if (hasStart && hasEnd) {
+      if (val.end_date! < val.start_date!) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: 'end_date must be on or after start_date',
+          path: ['end_date']
+        })
+        return
+      }
+      const startMs = Date.parse(`${val.start_date!}T00:00:00Z`)
+      const endMs = Date.parse(`${val.end_date!}T00:00:00Z`)
+      const days = Math.round((endMs - startMs) / 86_400_000) + 1
+      if (days > 31) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: 'Holiday range cannot exceed 31 days',
+          path: ['end_date']
+        })
+      }
+    }
+  })
+
+export const UpdateHolidaySchema = z.object({
   holiday_date: DateOnlyStringSchema,
-  name: z.string().trim().min(1, 'Holiday name is required').max(120)
+  name: z.string().trim().min(1, 'Holiday name is required').max(120),
+  dry_run: z.boolean().optional().default(false)
 })
 
 export const LeaveListQuerySchema = z.object({
