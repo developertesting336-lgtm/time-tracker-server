@@ -20,6 +20,11 @@ import { BROWSER_APPS_LIST } from '../constants/browserApps.js'
 import { getPool } from '../db.js'
 import type { AdminScopeMode, AnomalyType, UserRole } from '../types.js'
 import { toLocalDateAndSeconds } from './attendanceCalc.js'
+import {
+  loadApprovedLeaveAndHolidaysForRange,
+  resolveDayLeaveAndHolidayContext,
+  type LeaveAndHolidayLookup
+} from './attendanceLeaveHelper.js'
 import { parseUtcDateRange } from './reportsService.js'
 import {
   AnalyticsServiceError,
@@ -137,6 +142,7 @@ function detectAnomaliesForUser(input: {
   workingDays: Set<number>
   windowStartSec: number
   windowEndSec: number
+  leaveLookup?: LeaveAndHolidayLookup
 }): AnomalyItem[] {
   const results: AnomalyItem[] = []
 
@@ -163,6 +169,31 @@ function detectAnomaliesForUser(input: {
 
   for (const targetDate of input.targetDates) {
     if (targetDate < input.user.created_local_date) continue
+    const isWorkingDay = input.workingDays.has(getIsoWeekday(targetDate))
+    const dayCtx = input.leaveLookup
+      ? resolveDayLeaveAndHolidayContext(targetDate, isWorkingDay, input.user.user_id, input.leaveLookup)
+      : { isHoliday: false, leaveDay: null, expectedFraction: isWorkingDay ? 1 : 0 }
+
+    const todayDurationMin = dailyDurationMin.get(targetDate) ?? 0
+    if (
+      !dayCtx.isHoliday &&
+      dayCtx.leaveDay &&
+      dayCtx.leaveDay.day_fraction >= 1.0 &&
+      todayDurationMin > 0
+    ) {
+      results.push({
+        user_id: input.user.user_id,
+        user_name: input.user.user_name,
+        user_email: input.user.user_email,
+        date: targetDate,
+        anomaly_type: 'work_on_leave',
+        z_score: 0,
+        baseline_value: 0,
+        observed_value: round1(todayDurationMin),
+        unit: 'minutes',
+        description: `Tracked ${Math.round(todayDurationMin)}m on an approved full-day leave.`
+      })
+    }
 
     const baselineEnd = addDays(targetDate, -1)
     const rawStart = addDays(targetDate, -ANOMALY_BASELINE_DAYS)
@@ -203,8 +234,12 @@ function detectAnomaliesForUser(input: {
       continue
     }
 
-    const isWorkingDay = input.workingDays.has(getIsoWeekday(targetDate))
-    if (isWorkingDay && targetDate < input.todayLocal) {
+    if (
+      isWorkingDay &&
+      !dayCtx.isHoliday &&
+      !(dayCtx.leaveDay && dayCtx.leaveDay.day_fraction >= 1.0) &&
+      targetDate < input.todayLocal
+    ) {
       const todayMin = dailyDurationMin.get(targetDate) ?? 0
       const durMean = computeMean(activeDurationSeries)
       const durStd = computeStdDev(activeDurationSeries, durMean)
@@ -466,6 +501,12 @@ async function computeAnomaliesForUsers(input: {
   const windowStartSec = Math.max(0, parseHhMmToSeconds(input.startTime) - ANOMALY_AFTER_HOURS_BUFFER_SECONDS)
   const windowEndSec = Math.min(86400, parseHhMmToSeconds(input.endTime) + ANOMALY_AFTER_HOURS_BUFFER_SECONDS)
   const targetDates = enumerateDates(input.from, input.to)
+  const leaveLookup = await loadApprovedLeaveAndHolidaysForRange(
+    pool,
+    userIds,
+    input.from,
+    input.to
+  )
 
   const workingDaysSet = new Set(input.workingDays)
   const allItems: AnomalyItem[] = []
@@ -480,7 +521,8 @@ async function computeAnomaliesForUsers(input: {
       todayLocal: input.todayLocal,
       workingDays: workingDaysSet,
       windowStartSec,
-      windowEndSec
+      windowEndSec,
+      leaveLookup
     })
     allItems.push(...detected)
   }

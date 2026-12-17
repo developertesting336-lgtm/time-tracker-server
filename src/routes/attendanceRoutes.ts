@@ -26,6 +26,9 @@ const DailyAttendanceQuerySchema = z.object({
   status: z
     .enum([
       'off_day',
+      'holiday',
+      'on_leave',
+      'half_day_leave',
       'future',
       'absent',
       'not_checked_in',

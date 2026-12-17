@@ -11,3 +11,13 @@ Never point `TEST_DATABASE_URL` at a development, staging, or production databas
 - `TEST_DATABASE_ALLOWED_HOST` is set in `.env.test` and matches the test connection host
 - The target database name contains `"test"`
 - `ALLOW_TEST_DB_WIPE=yes` is explicitly set
+
+## Local Embedded Postgres Tests (`npm run test:pg`)
+
+To run real-PostgreSQL tests locally without Docker or touching any shared Supabase database:
+
+```bash
+npm run test:pg
+```
+
+This starts an ephemeral `embedded-postgres` instance in `.tmp-pg-test/` (gitignored), creates `timetracker_test`, sets `TEST_DATABASE_URL`, runs `vitest` (defaulting to `test/leaveServiceUnit.test.ts`, or pass extra test paths as arguments), and stops/cleans up `.tmp-pg-test/` on exit or failure.

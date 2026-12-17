@@ -6,3 +6,4 @@ dist/
 *.log
 test-output.txt
 *-output.txt
+.tmp-pg-test/
