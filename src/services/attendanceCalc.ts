@@ -3,6 +3,9 @@
 
 export type AttendanceStatus =
   | 'off_day'
+  | 'holiday'
+  | 'on_leave'
+  | 'half_day_leave'
   | 'future'
   | 'absent'
   | 'not_checked_in'
@@ -12,6 +15,12 @@ export type AttendanceStatus =
   | 'late'
   | 'early_departure'
   | 'late_early'
+
+export interface ApprovedLeaveContext {
+  day_fraction: 0.5 | 1.0
+  half_slot: 'full' | 'first_half' | 'second_half'
+  leave_code: 'casual' | 'sick' | 'paid' | 'unpaid'
+}
 
 export interface AttendanceEntryInput {
   started_at: Date | string
@@ -42,6 +51,8 @@ export interface DailyAttendanceInput {
   hasOpenEntry: boolean
   openEntryStartedAt: Date | string | null
   openEntryStartedLocalSeconds?: number
+  isHoliday?: boolean
+  leaveDay?: ApprovedLeaveContext | null
   schedule: AttendanceScheduleCalc
 }
 
@@ -60,6 +71,8 @@ export interface DailyAttendanceAggregateInput {
   lastQualifyingEndedLocalDate?: string
   lastQualifyingEndedLocalSeconds?: number
   earliestOpenStartedLocalSeconds?: number
+  isHoliday?: boolean
+  leaveDay?: ApprovedLeaveContext | null
   schedule: AttendanceScheduleCalc
 }
 
@@ -173,15 +186,52 @@ export function computeDailyAttendanceFromAggregates(
     }
   }
 
+  if (input.isHoliday) {
+    return {
+      firstCheckIn,
+      lastCheckOut,
+      totalDurationMs,
+      overtimeMs: 0,
+      status: 'holiday',
+      isLate: false,
+      isEarlyDeparture: false,
+      lateMinutes: 0,
+      earlyArrivalMinutes: 0,
+      earlyLeaveMinutes: 0
+    }
+  }
+
+  if (input.leaveDay && input.leaveDay.day_fraction >= 1.0) {
+    return {
+      firstCheckIn,
+      lastCheckOut,
+      totalDurationMs,
+      overtimeMs: 0,
+      status: 'on_leave',
+      isLate: false,
+      isEarlyDeparture: false,
+      lateMinutes: 0,
+      earlyArrivalMinutes: 0,
+      earlyLeaveMinutes: 0
+    }
+  }
+
+  const isHalfDayLeave = Boolean(input.leaveDay && input.leaveDay.day_fraction === 0.5)
+  const halfSlot = input.leaveDay?.half_slot ?? 'full'
+
   const startSec = parseHhMmToSeconds(input.schedule.start_time)
   const endSec = parseHhMmToSeconds(input.schedule.end_time)
   const graceDeadlineSec = startSec + input.schedule.grace_minutes * 60
-  const standardMs = input.schedule.standard_daily_minutes * 60_000
+  const standardMs =
+    input.schedule.standard_daily_minutes * (isHalfDayLeave ? 0.5 : 1) * 60_000
   const overtimeMs = Math.max(0, totalDurationMs - standardMs)
 
   if (!input.firstQualifyingStartedAt && !input.hasOpenEntry) {
-    const status: AttendanceStatus =
-      input.isToday && input.nowLocalSeconds < endSec ? 'not_checked_in' : 'absent'
+    const status: AttendanceStatus = isHalfDayLeave
+      ? 'half_day_leave'
+      : input.isToday && input.nowLocalSeconds < endSec
+        ? 'not_checked_in'
+        : 'absent'
     return {
       firstCheckIn: null,
       lastCheckOut: null,
@@ -203,7 +253,8 @@ export function computeDailyAttendanceFromAggregates(
         ? firstCheckInLocalSeconds
         : toLocalDateAndSeconds(firstCheckInInstant, input.schedule.timezone).seconds
   }
-  const isLate = resolvedFirstCheckInSec !== null && resolvedFirstCheckInSec > graceDeadlineSec
+  const rawIsLate = resolvedFirstCheckInSec !== null && resolvedFirstCheckInSec > graceDeadlineSec
+  const isLate = isHalfDayLeave && halfSlot === 'first_half' ? false : rawIsLate
   const lateMinutes =
     isLate && resolvedFirstCheckInSec !== null
       ? Math.floor((resolvedFirstCheckInSec - startSec) / 60)
@@ -231,7 +282,11 @@ export function computeDailyAttendanceFromAggregates(
   let isEarlyDeparture = false
   let earlyLeaveMinutes = 0
   const canEvaluateEarly = !(input.isToday && input.nowLocalSeconds < endSec)
-  if (canEvaluateEarly && input.lastQualifyingEndedAt) {
+  if (
+    canEvaluateEarly &&
+    input.lastQualifyingEndedAt &&
+    !(isHalfDayLeave && halfSlot === 'second_half')
+  ) {
     const endedLocal =
       typeof input.lastQualifyingEndedLocalSeconds === 'number' &&
       typeof input.lastQualifyingEndedLocalDate === 'string'
@@ -247,7 +302,7 @@ export function computeDailyAttendanceFromAggregates(
     }
   }
 
-  let status: AttendanceStatus = 'present'
+  let status: AttendanceStatus = isHalfDayLeave ? 'half_day_leave' : 'present'
   if (isLate && isEarlyDeparture) {
     status = 'late_early'
   } else if (isLate) {
@@ -301,6 +356,8 @@ export function computeDailyAttendance(input: DailyAttendanceInput): DailyAttend
     lastQualifyingEndedLocalDate: lastEntry?.endedLocalDate,
     lastQualifyingEndedLocalSeconds: lastEntry?.endedLocalSeconds,
     earliestOpenStartedLocalSeconds: input.openEntryStartedLocalSeconds,
+    isHoliday: input.isHoliday,
+    leaveDay: input.leaveDay,
     schedule: input.schedule
   })
 }

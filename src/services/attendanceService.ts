@@ -10,6 +10,10 @@ import {
   type AttendanceStatus
 } from './attendanceCalc.js'
 import {
+  loadApprovedLeaveAndHolidaysForRange,
+  resolveDayLeaveAndHolidayContext
+} from './attendanceLeaveHelper.js'
+import {
   getSchedule,
   normalizeScheduleTimezone,
   normalizeWorkingDays,
@@ -40,6 +44,9 @@ export interface DailyAttendanceSummary {
   in_progress: number
   incomplete: number
   off_day: number
+  holiday?: number
+  on_leave?: number
+  half_day_leave?: number
   early_arrival: number
   checked_in: number
   total: number
@@ -85,6 +92,14 @@ export interface MonthlyAttendanceItem {
   total_duration_ms: number
   overtime_ms: number
   off_day_ms: number
+  leave_days?: {
+    casual: number
+    sick: number
+    paid: number
+    unpaid: number
+    total: number
+  }
+  unpaid_leave_days?: number
 }
 
 export interface MonthlyAttendanceResponse {
@@ -263,6 +278,13 @@ async function fetchClassifiedDailyRows(input: {
   const isWorkingDay = schedule.working_days.includes(isoDow)
   const isToday = targetDate === nowLocal.date
 
+  const leaveLookup = await loadApprovedLeaveAndHolidaysForRange(
+    pool,
+    res.rows.map((r) => r.user_id),
+    targetDate,
+    targetDate
+  )
+
   const summary: DailyAttendanceSummary = {
     present: 0,
     late: 0,
@@ -273,6 +295,9 @@ async function fetchClassifiedDailyRows(input: {
     in_progress: 0,
     incomplete: 0,
     off_day: 0,
+    holiday: 0,
+    on_leave: 0,
+    half_day_leave: 0,
     early_arrival: 0,
     checked_in: 0,
     total: res.rows.length
@@ -280,6 +305,12 @@ async function fetchClassifiedDailyRows(input: {
 
   const allItems: DailyAttendanceItem[] = res.rows.map((row) => {
     const hasOpen = Boolean(row.has_open_entry)
+    const dayCtx = resolveDayLeaveAndHolidayContext(
+      targetDate,
+      isWorkingDay,
+      row.user_id,
+      leaveLookup
+    )
     const calc = computeDailyAttendanceFromAggregates({
       date: targetDate,
       isWorkingDay,
@@ -291,11 +322,13 @@ async function fetchClassifiedDailyRows(input: {
       allStoppedDurationMs: Number(row.all_stopped_duration_ms ?? 0),
       hasOpenEntry: hasOpen,
       earliestOpenStartedAt: row.earliest_open_started_at,
+      isHoliday: dayCtx.isHoliday,
+      leaveDay: dayCtx.leaveDay,
       schedule
     })
 
     if (calc.status !== 'future') {
-      summary[calc.status] += 1
+      summary[calc.status] = (summary[calc.status] ?? 0) + 1
     }
     if (CHECKED_IN_STATUSES.has(calc.status)) {
       summary.checked_in += 1
@@ -542,6 +575,13 @@ export async function getMonthlyAttendance(input: {
     aggMap.set(`${r.user_id}|${r.local_date.slice(0, 10)}`, r)
   }
 
+  const monthLeaveLookup = await loadApprovedLeaveAndHolidaysForRange(
+    pool,
+    pageUserIds,
+    firstDay,
+    lastDay
+  )
+
   const items: MonthlyAttendanceItem[] = usersRes.rows.map((u) => {
     const createdDate = u.created_local_date.slice(0, 10)
     const userStart = createdDate > firstDay ? createdDate : firstDay
@@ -557,12 +597,14 @@ export async function getMonthlyAttendance(input: {
     let total_duration_ms = 0
     let overtime_ms = 0
     let off_day_ms = 0
+    const leave_days = { casual: 0, sick: 0, paid: 0, unpaid: 0, total: 0 }
 
     for (const day of days) {
       const isWorkingDay = schedule.working_days.includes(getIsoWeekday(day))
       const isToday = day === nowLocal.date
       const agg = aggMap.get(`${u.user_id}|${day}`)
       const hasOpen = Boolean(agg?.has_open_entry)
+      const dayCtx = resolveDayLeaveAndHolidayContext(day, isWorkingDay, u.user_id, monthLeaveLookup)
 
       const calc = computeDailyAttendanceFromAggregates({
         date: day,
@@ -575,10 +617,18 @@ export async function getMonthlyAttendance(input: {
         allStoppedDurationMs: Number(agg?.all_stopped_duration_ms ?? 0),
         hasOpenEntry: hasOpen,
         earliestOpenStartedAt: agg?.earliest_open_started_at ?? null,
+        isHoliday: dayCtx.isHoliday,
+        leaveDay: dayCtx.leaveDay,
         schedule
       })
 
-      if (isWorkingDay) working_days += 1
+      if (isWorkingDay && !dayCtx.isHoliday) working_days += 1
+      if (!dayCtx.isHoliday && dayCtx.leaveDay) {
+        leave_days[dayCtx.leaveDay.leave_code] =
+          Math.round((leave_days[dayCtx.leaveDay.leave_code] + dayCtx.leaveDay.day_fraction) * 10) /
+          10
+        leave_days.total = Math.round((leave_days.total + dayCtx.leaveDay.day_fraction) * 10) / 10
+      }
       if (
         calc.status === 'present' ||
         calc.status === 'late' ||
@@ -614,7 +664,9 @@ export async function getMonthlyAttendance(input: {
       incomplete_days,
       total_duration_ms,
       overtime_ms,
-      off_day_ms
+      off_day_ms,
+      leave_days,
+      unpaid_leave_days: leave_days.unpaid
     }
   })
 

@@ -583,6 +583,139 @@ export const MIGRATIONS: Migration[] = [
         END IF;
       END $$;
     `
+  },
+  {
+    version: 18,
+    name: 'leave_and_holidays',
+    sql: `
+      CREATE TABLE IF NOT EXISTS leave_types (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        code TEXT NOT NULL UNIQUE CHECK (code IN ('casual', 'sick', 'paid', 'unpaid')),
+        name TEXT NOT NULL,
+        is_paid BOOLEAN NOT NULL DEFAULT true,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+
+      INSERT INTO leave_types (code, name, is_paid) VALUES
+        ('casual', 'Casual Leave', true),
+        ('sick', 'Sick Leave', true),
+        ('paid', 'Paid Leave', true),
+        ('unpaid', 'Unpaid Leave', false)
+      ON CONFLICT (code) DO NOTHING;
+
+      CREATE TABLE IF NOT EXISTS leave_policies (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        leave_type_id UUID NOT NULL UNIQUE REFERENCES leave_types(id) ON DELETE CASCADE,
+        yearly_quota NUMERIC(5,1) NOT NULL DEFAULT 0 CHECK (yearly_quota >= 0),
+        allow_half_day BOOLEAN NOT NULL DEFAULT true,
+        max_consecutive_days INT CHECK (max_consecutive_days IS NULL OR max_consecutive_days >= 1),
+        min_notice_days INT NOT NULL DEFAULT 0 CHECK (min_notice_days >= 0),
+        carry_forward_max NUMERIC(5,1) NOT NULL DEFAULT 0 CHECK (carry_forward_max >= 0),
+        reason_required BOOLEAN NOT NULL DEFAULT true,
+        updated_by UUID REFERENCES users(id) ON DELETE SET NULL,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+
+      INSERT INTO leave_policies (
+        leave_type_id, yearly_quota, allow_half_day, max_consecutive_days, min_notice_days, carry_forward_max, reason_required
+      )
+      SELECT
+        lt.id,
+        CASE lt.code
+          WHEN 'casual' THEN 12.0
+          WHEN 'sick' THEN 10.0
+          WHEN 'paid' THEN 15.0
+          ELSE 0.0
+        END,
+        true,
+        NULL,
+        0,
+        CASE lt.code WHEN 'paid' THEN 5.0 ELSE 0.0 END,
+        true
+      FROM leave_types lt
+      ON CONFLICT (leave_type_id) DO NOTHING;
+
+      CREATE TABLE IF NOT EXISTS leave_balances (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        leave_type_id UUID NOT NULL REFERENCES leave_types(id) ON DELETE CASCADE,
+        year INT NOT NULL CHECK (year >= 2000 AND year <= 2100),
+        allocated NUMERIC(5,1) NOT NULL DEFAULT 0 CHECK (allocated >= 0),
+        carried_forward NUMERIC(5,1) NOT NULL DEFAULT 0 CHECK (carried_forward >= 0),
+        adjustment NUMERIC(5,1) NOT NULL DEFAULT 0,
+        updated_by UUID REFERENCES users(id) ON DELETE SET NULL,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        UNIQUE (user_id, leave_type_id, year)
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_leave_balances_user_year
+        ON leave_balances(user_id, year);
+
+      CREATE TABLE IF NOT EXISTS leave_requests (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        leave_type_id UUID NOT NULL REFERENCES leave_types(id) ON DELETE RESTRICT,
+        start_date DATE NOT NULL,
+        end_date DATE NOT NULL,
+        start_half TEXT NOT NULL DEFAULT 'full' CHECK (start_half IN ('full', 'first_half', 'second_half')),
+        end_half TEXT NOT NULL DEFAULT 'full' CHECK (end_half IN ('full', 'first_half', 'second_half')),
+        total_days NUMERIC(4,1) NOT NULL CHECK (total_days > 0),
+        reason TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'approved', 'rejected', 'cancelled')),
+        reviewed_by UUID REFERENCES users(id) ON DELETE SET NULL,
+        reviewed_at TIMESTAMPTZ,
+        review_note TEXT,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        CHECK (start_date <= end_date)
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_leave_requests_user_status
+        ON leave_requests(user_id, status, start_date);
+      CREATE INDEX IF NOT EXISTS idx_leave_requests_status_created
+        ON leave_requests(status, created_at DESC);
+
+      CREATE TABLE IF NOT EXISTS leave_request_days (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        request_id UUID NOT NULL REFERENCES leave_requests(id) ON DELETE CASCADE,
+        user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        leave_date DATE NOT NULL,
+        day_fraction NUMERIC(2,1) NOT NULL CHECK (day_fraction IN (0.5, 1.0)),
+        half_slot TEXT NOT NULL DEFAULT 'full' CHECK (half_slot IN ('full', 'first_half', 'second_half')),
+        UNIQUE (request_id, leave_date)
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_leave_request_days_user_date
+        ON leave_request_days(user_id, leave_date);
+
+      CREATE TABLE IF NOT EXISTS holidays (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        holiday_date DATE NOT NULL UNIQUE,
+        name TEXT NOT NULL,
+        is_optional BOOLEAN NOT NULL DEFAULT false,
+        created_by UUID REFERENCES users(id) ON DELETE SET NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_holidays_date
+        ON holidays(holiday_date);
+
+      ALTER TABLE leave_types ENABLE ROW LEVEL SECURITY;
+      ALTER TABLE leave_policies ENABLE ROW LEVEL SECURITY;
+      ALTER TABLE leave_balances ENABLE ROW LEVEL SECURITY;
+      ALTER TABLE leave_requests ENABLE ROW LEVEL SECURITY;
+      ALTER TABLE leave_request_days ENABLE ROW LEVEL SECURITY;
+      ALTER TABLE holidays ENABLE ROW LEVEL SECURITY;
+
+      DO $$ BEGIN
+        IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon') THEN
+          REVOKE ALL ON leave_types, leave_policies, leave_balances, leave_requests, leave_request_days, holidays FROM anon;
+        END IF;
+        IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticated') THEN
+          REVOKE ALL ON leave_types, leave_policies, leave_balances, leave_requests, leave_request_days, holidays FROM authenticated;
+        END IF;
+      END $$;
+    `
   }
 ]
 

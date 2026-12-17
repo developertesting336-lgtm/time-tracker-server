@@ -218,6 +218,9 @@ describe('GET /api/attendance/daily', () => {
       in_progress: 0,
       incomplete: 0,
       off_day: 0,
+      holiday: 0,
+      on_leave: 0,
+      half_day_leave: 0,
       early_arrival: 0,
       checked_in: 2,
       total: 3

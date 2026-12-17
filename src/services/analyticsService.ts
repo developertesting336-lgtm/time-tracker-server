@@ -10,6 +10,11 @@ import {
   type AttendanceScheduleCalc
 } from './attendanceCalc.js'
 import {
+  loadApprovedLeaveAndHolidaysForRange,
+  resolveDayLeaveAndHolidayContext,
+  type LeaveAndHolidayLookup
+} from './attendanceLeaveHelper.js'
+import {
   getSchedule,
   normalizeScheduleTimezone,
   normalizeWorkingDays,
@@ -184,7 +189,8 @@ function computeOvertimeFromDailyRows(
   nowLocalSeconds: number,
   calcSchedule: AttendanceScheduleCalc,
   dailyMap: Map<string, DailyAggRow>,
-  createdLocalDate?: string | null
+  createdLocalDate?: string | null,
+  leaveLookup?: LeaveAndHolidayLookup
 ): {
   overtimeMs: number
   overtimeDays: number
@@ -204,6 +210,9 @@ function computeOvertimeFromDailyRows(
     const isFuture = date > todayLocal
     const isToday = date === todayLocal
     const row = dailyMap.get(`${userId}|${date}`)
+    const dayCtx = leaveLookup
+      ? resolveDayLeaveAndHolidayContext(date, isWorkingDay, userId, leaveLookup)
+      : { isHoliday: false, leaveDay: null, expectedFraction: isWorkingDay ? 1 : 0 }
 
     const result = computeDailyAttendanceFromAggregates({
       date,
@@ -216,6 +225,8 @@ function computeOvertimeFromDailyRows(
       allStoppedDurationMs: Number(row?.all_stopped_duration_ms ?? 0),
       hasOpenEntry: false,
       earliestOpenStartedAt: null,
+      isHoliday: dayCtx.isHoliday,
+      leaveDay: dayCtx.leaveDay,
       schedule: calcSchedule
     })
 
@@ -451,6 +462,12 @@ export async function getAnalyticsProductivity(input: {
   )
   const days = enumerateDays(range.from, range.to)
   const workingSet = new Set(schedule.working_days)
+  const prodLeaveLookup = await loadApprovedLeaveAndHolidaysForRange(
+    pool,
+    pageUserIds,
+    range.from,
+    range.to
+  )
 
   let summaryDurationMs = 0
   let summaryOvertimeMs = 0
@@ -474,7 +491,8 @@ export async function getAnalyticsProductivity(input: {
       nowLocal.seconds,
       calcSchedule,
       dailyMap,
-      r.created_local_date
+      r.created_local_date,
+      prodLeaveLookup
     )
 
     summaryDurationMs += totalDurationMs
@@ -620,6 +638,12 @@ export async function getAnalyticsCompare(input: {
   )
   const days = enumerateDays(range.from, range.to)
   const workingSet = new Set(schedule.working_days)
+  const compareLeaveLookup = await loadApprovedLeaveAndHolidaysForRange(
+    pool,
+    foundIds,
+    range.from,
+    range.to
+  )
 
   const users = res.rows.map((r) => {
     const totalDurationMs = Number(r.total_duration_ms)
@@ -638,7 +662,8 @@ export async function getAnalyticsCompare(input: {
       nowLocal.seconds,
       calcSchedule,
       dailyMap,
-      r.created_local_date
+      r.created_local_date,
+      compareLeaveLookup
     )
     return {
       user_id: r.user_id,
@@ -761,6 +786,13 @@ export async function getAnalyticsWorkload(input: {
     queryParams
   )
 
+  const workloadLeaveLookup = await loadApprovedLeaveAndHolidaysForRange(
+    pool,
+    rowsRes.rows.map((r) => r.user_id),
+    range.from,
+    effectiveEnd
+  )
+
   let overloadedCount = 0
   let normalCount = 0
   let utilizationSum = 0
@@ -771,11 +803,18 @@ export async function getAnalyticsWorkload(input: {
       r.created_local_date && r.created_local_date > range.from
         ? r.created_local_date
         : range.from
-    const workingDaysUpToToday =
+    const expectedDaysEquivalent =
       userStart <= effectiveEnd
-        ? enumerateDays(userStart, effectiveEnd).filter((d) => workingSet.has(getIsoWeekday(d))).length
+        ? enumerateDays(userStart, effectiveEnd).reduce((sum, d) => {
+            const isWorking = workingSet.has(getIsoWeekday(d))
+            return (
+              sum +
+              resolveDayLeaveAndHolidayContext(d, isWorking, r.user_id, workloadLeaveLookup)
+                .expectedFraction
+            )
+          }, 0)
         : 0
-    const expectedMs = workingDaysUpToToday * schedule.standard_daily_minutes * 60 * 1000
+    const expectedMs = Math.round(expectedDaysEquivalent * schedule.standard_daily_minutes * 60 * 1000)
     const utilizationPct =
       expectedMs > 0 ? Math.round((totalDurationMs / expectedMs) * 1000) / 10 : 0
     const status: 'overloaded' | 'normal' =
@@ -917,6 +956,12 @@ export async function getAnalyticsOvertime(input: {
   )
   const days = enumerateDays(range.from, range.to)
   const workingSet = new Set(schedule.working_days)
+  const otLeaveLookup = await loadApprovedLeaveAndHolidaysForRange(
+    pool,
+    pageUserIds,
+    range.from,
+    range.to
+  )
 
   let totalOvertimeMs = 0
   let usersWithOvertime = 0
@@ -931,7 +976,8 @@ export async function getAnalyticsOvertime(input: {
       nowLocal.seconds,
       calcSchedule,
       dailyMap,
-      r.created_local_date
+      r.created_local_date,
+      otLeaveLookup
     )
     totalOvertimeMs += ot.overtimeMs
     if (ot.overtimeMs > 0) usersWithOvertime += 1
@@ -1273,6 +1319,12 @@ export async function getAnalyticsMonthly(input: {
   )
   const days = enumerateDays(range.from, range.to)
   const workingSet = new Set(schedule.working_days)
+  const monthlyLeaveLookup = await loadApprovedLeaveAndHolidaysForRange(
+    pool,
+    pageUserIds,
+    range.from,
+    range.to
+  )
 
   let summaryDurationMs = 0
   let summaryOvertimeMs = 0
@@ -1290,7 +1342,8 @@ export async function getAnalyticsMonthly(input: {
       nowLocal.seconds,
       calcSchedule,
       dailyMap,
-      r.created_local_date
+      r.created_local_date,
+      monthlyLeaveLookup
     )
     summaryDurationMs += totalDurationMs
     summaryOvertimeMs += ot.overtimeMs
@@ -1338,7 +1391,8 @@ export async function getAnalyticsMonthly(input: {
         nowLocal.seconds,
         calcSchedule,
         dailyMap,
-        createdDateByUserId.get(uid)
+        createdDateByUserId.get(uid),
+        monthlyLeaveLookup
       )
       mOvertime += ot.overtimeMs
       mPresent += ot.daysPresent

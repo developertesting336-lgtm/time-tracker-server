@@ -171,6 +171,8 @@ describe('GET /api/attendance/monthly', () => {
         ]
       })
       .mockResolvedValueOnce({ rows: [] })
+      .mockResolvedValueOnce({ rows: [] }) // leave
+      .mockResolvedValueOnce({ rows: [] }) // holidays
 
     const assignedRes = await request(app)
       .get('/api/attendance/monthly?month=2026-02&limit=1&offset=1')
@@ -197,7 +199,7 @@ describe('GET /api/attendance/monthly', () => {
     await request(app)
       .get('/api/attendance/monthly?month=2026-01')
       .set('Authorization', `Bearer ${tok(IDS.adminAll, 'admin')}`)
-    const [allCountSql] = mockQuery.mock.calls[3] as [string, unknown[]]
+    const [allCountSql] = mockQuery.mock.calls[5] as [string, unknown[]]
     expect(allCountSql).not.toContain('u.admin_id =')
   })
 
@@ -256,6 +258,8 @@ describe('GET /api/attendance/monthly', () => {
           // Thu Dec 10 (today before 18:00): no rows -> not_checked_in (NOT absent)
         ]
       })
+      .mockResolvedValueOnce({ rows: [] }) // leave
+      .mockResolvedValueOnce({ rows: [] }) // holidays
 
     const res = await request(app)
       .get('/api/attendance/monthly?month=2026-12')
@@ -276,7 +280,15 @@ describe('GET /api/attendance/monthly', () => {
       incomplete_days: 0,
       total_duration_ms: 18 * 3600_000,
       overtime_ms: 1 * 3600_000,
-      off_day_ms: 2 * 3600_000
+      off_day_ms: 2 * 3600_000,
+      leave_days: {
+        casual: 0,
+        sick: 0,
+        paid: 0,
+        unpaid: 0,
+        total: 0
+      },
+      unpaid_leave_days: 0
     })
   })
 
@@ -330,6 +342,8 @@ describe('GET /api/attendance/monthly', () => {
           }
         ]
       })
+      .mockResolvedValueOnce({ rows: [] }) // leave
+      .mockResolvedValueOnce({ rows: [] }) // holidays
 
     const res = await request(app)
       .get('/api/attendance/monthly?month=2026-03')

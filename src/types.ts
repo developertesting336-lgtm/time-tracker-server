@@ -283,7 +283,8 @@ export const AnomalyTypeSchema = z.enum([
   'hours_drop',
   'after_hours_burst',
   'low_input_long_session',
-  'unproductive_spike'
+  'unproductive_spike',
+  'work_on_leave'
 ])
 export type AnomalyType = z.infer<typeof AnomalyTypeSchema>
 
@@ -353,6 +354,103 @@ export const ManagementReportQuerySchema = z.object({
   to: z.string().trim().optional()
 })
 export type ManagementReportQuery = z.infer<typeof ManagementReportQuerySchema>
+
+export const LeaveCodeSchema = z.enum(['casual', 'sick', 'paid', 'unpaid'])
+export type LeaveCode = z.infer<typeof LeaveCodeSchema>
+
+export const LeaveHalfSlotSchema = z.enum(['full', 'first_half', 'second_half'])
+export type LeaveHalfSlot = z.infer<typeof LeaveHalfSlotSchema>
+
+export const LeaveRequestStatusSchema = z.enum(['pending', 'approved', 'rejected', 'cancelled'])
+export type LeaveRequestStatus = z.infer<typeof LeaveRequestStatusSchema>
+
+const DateOnlyStringSchema = z.string().trim().regex(/^\d{4}-\d{2}-\d{2}$/, 'Invalid date (expected YYYY-MM-DD)')
+
+export const ApplyLeaveSchema = z
+  .object({
+    leave_type_id: z.string().uuid('Invalid leave_type_id'),
+    start_date: DateOnlyStringSchema,
+    end_date: DateOnlyStringSchema,
+    start_half: LeaveHalfSlotSchema.default('full'),
+    end_half: LeaveHalfSlotSchema.default('full'),
+    reason: z.string().trim().max(500, 'Reason cannot exceed 500 characters').default('')
+  })
+  .refine((d) => d.start_date <= d.end_date, {
+    message: 'start_date cannot be after end_date',
+    path: ['end_date']
+  })
+
+export const ReviewLeaveSchema = z.object({
+  note: z.string().trim().max(500, 'Review note cannot exceed 500 characters').optional()
+})
+
+export const UpdateLeavePolicySchema = z.object({
+  yearly_quota: z.number().min(0).max(365).multipleOf(0.5),
+  allow_half_day: z.boolean(),
+  max_consecutive_days: z.number().int().min(1).max(365).nullable(),
+  min_notice_days: z.number().int().min(0).max(365),
+  carry_forward_max: z.number().min(0).max(365).multipleOf(0.5),
+  reason_required: z.boolean()
+})
+
+export const AllocateYearlyLeaveSchema = z.object({
+  year: z.number().int().min(2000).max(2100),
+  leave_type_id: z.string().uuid().optional(),
+  user_ids: z.array(z.string().uuid()).max(500).optional(),
+  allocated: z.number().min(0).max(365).multipleOf(0.5).optional(),
+  dry_run: z.boolean().default(false),
+  overwrite_existing: z.boolean().default(false)
+})
+
+export const AdjustLeaveBalanceSchema = z.object({
+  user_id: z.string().uuid('Invalid user_id'),
+  leave_type_id: z.string().uuid('Invalid leave_type_id'),
+  year: z.number().int().min(2000).max(2100),
+  adjustment_delta: z.number().min(-365).max(365).multipleOf(0.5),
+  adjustment_note: z
+    .string()
+    .trim()
+    .max(200, 'Adjustment note cannot exceed 200 characters')
+    .optional(),
+  force: z.boolean().default(false)
+})
+
+export const RolloverLeaveYearSchema = z
+  .object({
+    from_year: z.number().int().min(2000).max(2099),
+    to_year: z.number().int().min(2001).max(2100),
+    user_ids: z.array(z.string().uuid()).max(500).optional()
+  })
+  .refine((d) => d.to_year === d.from_year + 1, {
+    message: 'to_year must equal from_year + 1',
+    path: ['to_year']
+  })
+
+export const CreateHolidaySchema = z.object({
+  holiday_date: DateOnlyStringSchema,
+  name: z.string().trim().min(1, 'Holiday name is required').max(120),
+  is_optional: z.boolean().default(false)
+})
+
+export const LeaveListQuerySchema = z.object({
+  status: LeaveRequestStatusSchema.optional(),
+  user_id: z.string().uuid().optional(),
+  year: z.coerce.number().int().min(2000).max(2100).optional(),
+  limit: z.coerce.number().int().min(1).max(100).default(25),
+  offset: z.coerce.number().int().min(0).default(0)
+})
+
+export const TeamBalancesQuerySchema = z.object({
+  year: z.coerce.number().int().min(2000).max(2100).optional(),
+  search: z.string().trim().max(100).optional(),
+  page: z.coerce.number().int().min(1).default(1),
+  page_size: z.coerce.number().int().min(1).max(50).default(10)
+})
+
+export const LeaveCalendarQuerySchema = z.object({
+  from: DateOnlyStringSchema,
+  to: DateOnlyStringSchema
+})
 
 export interface UserRecord {
   id: string

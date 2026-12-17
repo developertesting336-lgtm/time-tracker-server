@@ -246,7 +246,8 @@ export async function getManagementReport(input: {
     hours_drop: 0,
     after_hours_burst: 0,
     low_input_long_session: 0,
-    unproductive_spike: 0
+    unproductive_spike: 0,
+    work_on_leave: 0
   }
   for (const item of anomaliesAll.items) {
     byType[item.anomaly_type] = (byType[item.anomaly_type] ?? 0) + 1
