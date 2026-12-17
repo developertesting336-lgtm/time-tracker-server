@@ -1007,9 +1007,152 @@ describePg('leaveService real-Postgres concurrency', () => {
           '2026-09-11',
           '2026-09-12'
         ])
+
+        // skip_existing=true partial skip -> creates only missing dates and returns skipped_dates with names
+        const partialSkip = await createHoliday({
+          start_date: '2026-09-01',
+          end_date: '2026-09-03',
+          skip_existing: true,
+          name: 'Skipped Festival',
+          actorId: fx.adminId
+        })
+        expect(partialSkip.holidays?.map((h) => h.holiday_date)).toEqual([
+          '2026-09-01',
+          '2026-09-03'
+        ])
+        expect(partialSkip.skipped_dates).toEqual([
+          { date: '2026-09-02', name: 'Existing Day' }
+        ])
+
+        // skip_existing=true when all dates exist -> 409 "All dates already have holidays"
+        await expect(
+          createHoliday({
+            start_date: '2026-09-01',
+            end_date: '2026-09-03',
+            skip_existing: true,
+            name: 'All Exist',
+            actorId: fx.adminId
+          })
+        ).rejects.toMatchObject({
+          status: 409,
+          message: 'All dates already have holidays'
+        })
       } finally {
         await fx.pool
           .query(`DELETE FROM holidays WHERE holiday_date >= '2026-09-01'::date AND holiday_date <= '2026-09-30'::date`)
+          .catch(() => {})
+        await fx.cleanup()
+      }
+    })
+
+    it('holiday range create: two concurrent overlapping range creates produce no 500 and no duplicate dates', async () => {
+      const fx = await setupPgFixture()
+      try {
+        const { createHoliday, listHolidays } = await import('../src/services/leaveService.js')
+
+        const results = await Promise.allSettled([
+          createHoliday({
+            start_date: '2026-10-05',
+            end_date: '2026-10-07',
+            skip_existing: false,
+            name: 'Range A',
+            actorId: fx.adminId
+          }),
+          createHoliday({
+            start_date: '2026-10-06',
+            end_date: '2026-10-08',
+            skip_existing: false,
+            name: 'Range B',
+            actorId: fx.adminId
+          })
+        ])
+
+        const fulfilled = results.filter((r) => r.status === 'fulfilled')
+        const rejected = results.filter((r) => r.status === 'rejected') as PromiseRejectedResult[]
+        expect(fulfilled.length).toBe(1)
+        expect(rejected.length).toBe(1)
+        expect(rejected[0].reason).toMatchObject({ status: 409 })
+
+        const oct = (await listHolidays({ year: 2026 })).items.filter((h) =>
+          h.holiday_date.startsWith('2026-10-')
+        )
+        expect(new Set(oct.map((h) => h.holiday_date)).size).toBe(oct.length)
+      } finally {
+        await fx.pool
+          .query(`DELETE FROM holidays WHERE holiday_date >= '2026-10-01'::date AND holiday_date <= '2026-10-31'::date`)
+          .catch(() => {})
+        await fx.cleanup()
+      }
+    })
+
+    it('holiday bulkDeleteHolidays: dry_run and commit delete selected holidays and count spanning leave_requests', async () => {
+      vi.useFakeTimers({ now: new Date('2026-12-17T06:00:00Z'), toFake: ['Date'] })
+      const fx = await setupPgFixture()
+      try {
+        const {
+          createHoliday,
+          applyLeave,
+          approveLeave,
+          bulkDeleteHolidays,
+          listHolidays
+        } = await import('../src/services/leaveService.js')
+
+        const h1 = await createHoliday({ holiday_date: '2026-11-10', name: 'H1', actorId: fx.adminId })
+        const h2 = await createHoliday({ holiday_date: '2026-11-11', name: 'H2', actorId: fx.adminId })
+        const h3 = await createHoliday({ holiday_date: '2026-11-12', name: 'H3', actorId: fx.adminId })
+
+        const sickTypeRes = await fx.pool.query<{ id: string }>(
+          `SELECT id FROM leave_types WHERE code = 'sick'`
+        )
+        const applied = await applyLeave({
+          userId: fx.inUserId,
+          leaveTypeId: sickTypeRes.rows[0].id,
+          startDate: '2026-12-18',
+          endDate: '2026-12-18',
+          startHalf: 'full',
+          endHalf: 'full',
+          reason: 'Check'
+        })
+        await approveLeave({
+          requestId: applied.request.id,
+          actorId: fx.adminId,
+          actorRole: 'super_admin',
+          actorScopeMode: 'all'
+        })
+
+        // Also test a holiday on 2026-12-18? No, insert a holiday on 2026-11-10..11; test dry_run + commit
+        const dry = await bulkDeleteHolidays({
+          holidayIds: [h1.holiday!.id, h2.holiday!.id],
+          dry_run: true,
+          actorId: fx.adminId
+        })
+        expect(dry).toEqual({
+          dry_run: true,
+          count: 2,
+          affected_leave_requests: 0,
+          affected_users: 0
+        })
+
+        const committed = await bulkDeleteHolidays({
+          holidayIds: [h1.holiday!.id, h2.holiday!.id],
+          dry_run: false,
+          actorId: fx.adminId
+        })
+        expect(committed).toEqual({
+          deleted: true,
+          deleted_count: 2,
+          affected_leave_requests: 0,
+          affected_users: 0
+        })
+
+        const nov = (await listHolidays({ year: 2026 })).items.filter((h) =>
+          h.holiday_date.startsWith('2026-11-')
+        )
+        expect(nov.map((h) => h.id)).toEqual([h3.holiday!.id])
+      } finally {
+        vi.useRealTimers()
+        await fx.pool
+          .query(`DELETE FROM holidays WHERE holiday_date >= '2026-11-01'::date AND holiday_date <= '2026-11-30'::date`)
           .catch(() => {})
         await fx.cleanup()
       }

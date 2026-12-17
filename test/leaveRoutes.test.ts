@@ -1398,6 +1398,23 @@ describe('leaveRoutes', () => {
       .post('/api/holidays')
       .send({ start_date: '2026-01-01', end_date: '2026-02-05', name: 'Too long' })
     expect(tooLongRes.status).toBe(400)
+
+    const skipOnSingleRes = await request(app)
+      .post('/api/holidays')
+      .send({ holiday_date: '2026-12-25', skip_existing: true, name: 'Christmas' })
+    expect(skipOnSingleRes.status).toBe(400)
+
+    resetClientMock()
+    mockClientQuery
+      .mockResolvedValueOnce({}) // BEGIN
+      .mockResolvedValueOnce({ rows: [{ holiday_date: '2026-12-25', name: 'Christmas' }] }) // existing
+      .mockResolvedValueOnce({}) // ROLLBACK
+    const conflictRes = await request(app)
+      .post('/api/holidays')
+      .send({ start_date: '2026-12-25', end_date: '2026-12-26', name: 'Break' })
+    expect(conflictRes.status).toBe(409)
+    expect(conflictRes.body.conflicts).toEqual([{ date: '2026-12-25', name: 'Christmas' }])
+    expect(typeof conflictRes.body.error).toBe('string')
   })
 
   it('PATCH /api/holidays/:id and DELETE /api/holidays/:id support role checks, validation, and dry_run', async () => {
@@ -1433,6 +1450,45 @@ describe('leaveRoutes', () => {
     expect(delDry.body).toEqual({
       dry_run: true,
       id: HOL_ID,
+      affected_leave_requests: 1,
+      affected_users: 1
+    })
+  })
+
+  it('POST /api/holidays/bulk-delete enforces admin roles, validates holiday_ids, and supports dry_run', async () => {
+    const HOL_ID_1 = '44444444-4444-4444-8444-444444444444'
+    const HOL_ID_2 = '55555555-5555-4555-8555-555555555555'
+    currentAuthUser.role = 'manager'
+    const mgrRes = await request(app)
+      .post('/api/holidays/bulk-delete')
+      .send({ holiday_ids: [HOL_ID_1] })
+    expect(mgrRes.status).toBe(403)
+
+    currentAuthUser.role = 'admin'
+    const emptyRes = await request(app)
+      .post('/api/holidays/bulk-delete')
+      .send({ holiday_ids: [] })
+    expect(emptyRes.status).toBe(400)
+
+    resetClientMock()
+    mockClientQuery
+      .mockResolvedValueOnce({}) // BEGIN
+      .mockResolvedValueOnce({
+        rows: [
+          { id: HOL_ID_1, holiday_date: '2026-12-25' },
+          { id: HOL_ID_2, holiday_date: '2026-12-26' }
+        ]
+      })
+      .mockResolvedValueOnce({ rows: [{ id: 'r1', user_id: 'u1' }] })
+      .mockResolvedValueOnce({}) // ROLLBACK
+
+    const dryRes = await request(app)
+      .post('/api/holidays/bulk-delete')
+      .send({ holiday_ids: [HOL_ID_1, HOL_ID_2], dry_run: true })
+    expect(dryRes.status).toBe(200)
+    expect(dryRes.body).toEqual({
+      dry_run: true,
+      count: 2,
       affected_leave_requests: 1,
       affected_users: 1
     })

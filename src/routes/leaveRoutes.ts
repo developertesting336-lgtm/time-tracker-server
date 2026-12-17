@@ -11,6 +11,7 @@ import {
   allocateYearlyLeave,
   applyLeave,
   approveLeave,
+  bulkDeleteHolidays,
   cancelLeave,
   createHoliday,
   deleteHoliday,
@@ -32,6 +33,7 @@ import {
   AdjustLeaveBalanceSchema,
   AllocateYearlyLeaveSchema,
   ApplyLeaveSchema,
+  BulkDeleteHolidaysSchema,
   CreateHolidaySchema,
   LeaveCalendarQuerySchema,
   LeaveListQuerySchema,
@@ -47,7 +49,12 @@ const UuidSchema = z.string().uuid('Invalid UUID')
 
 function handleLeaveError(res: Response, label: string, err: unknown): void {
   if (err instanceof LeaveServiceError) {
-    res.status(err.status).json({ error: err.message })
+    const body: Record<string, unknown> = {}
+    if (err.details?.conflicts !== undefined) {
+      body.conflicts = err.details.conflicts
+    }
+    body.error = err.message
+    res.status(err.status).json(body)
     return
   }
   console.error(`[leaveRoutes] ${label} error:`, err instanceof Error ? err.message : String(err))
@@ -522,6 +529,7 @@ leaveRouter.post(
           holiday_date: parsed.data.holiday_date,
           start_date: parsed.data.start_date,
           end_date: parsed.data.end_date,
+          skip_existing: parsed.data.skip_existing,
           name: parsed.data.name,
           actorId: req.user!.id
         })
@@ -586,6 +594,31 @@ leaveRouter.delete(
       )
     } catch (err) {
       handleLeaveError(res, 'DELETE /holidays/:id', err)
+    }
+  }
+)
+
+leaveRouter.post(
+  '/holidays/bulk-delete',
+  requireAuth,
+  requireRole('super_admin', 'admin'),
+  async (req: AuthenticatedRequest, res: Response) => {
+    if (!guardPostgres(res)) return
+    const parsed = BulkDeleteHolidaysSchema.safeParse(req.body)
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid bulk delete payload' })
+      return
+    }
+    try {
+      res.json(
+        await bulkDeleteHolidays({
+          holidayIds: parsed.data.holiday_ids,
+          dry_run: parsed.data.dry_run,
+          actorId: req.user!.id
+        })
+      )
+    } catch (err) {
+      handleLeaveError(res, 'POST /holidays/bulk-delete', err)
     }
   }
 )

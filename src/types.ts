@@ -431,6 +431,7 @@ export const CreateHolidaySchema = z
     holiday_date: DateOnlyStringSchema.optional(),
     start_date: DateOnlyStringSchema.optional(),
     end_date: DateOnlyStringSchema.optional(),
+    skip_existing: z.boolean().optional(),
     name: z.string().trim().min(1, 'Holiday name is required').max(120)
   })
   .superRefine((val, ctx) => {
@@ -443,6 +444,14 @@ export const CreateHolidaySchema = z
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
         message: 'Provide either holiday_date or start_date/end_date, not both'
+      })
+      return
+    }
+    if (hasSingle && val.skip_existing === true) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'skip_existing is only supported for date range creation',
+        path: ['skip_existing']
       })
       return
     }
@@ -478,6 +487,11 @@ export const CreateHolidaySchema = z
 export const UpdateHolidaySchema = z.object({
   holiday_date: DateOnlyStringSchema,
   name: z.string().trim().min(1, 'Holiday name is required').max(120),
+  dry_run: z.boolean().optional().default(false)
+})
+
+export const BulkDeleteHolidaysSchema = z.object({
+  holiday_ids: z.array(z.string().uuid('Invalid holiday ID')).min(1).max(100),
   dry_run: z.boolean().optional().default(false)
 })
 
