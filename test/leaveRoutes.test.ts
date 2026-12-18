@@ -68,6 +68,13 @@ vi.mock('../src/middleware/auth.js', () => ({
   }
 }))
 
+vi.mock('../src/services/notificationService.js', () => ({
+  createNotifications: vi.fn(async () => []),
+  emitAfterCommit: vi.fn(async () => {}),
+  getLeaveAppliedApproverIds: vi.fn(async () => []),
+  getAllActiveUserIds: vi.fn(async () => [])
+}))
+
 vi.mock('../src/services/scopeService.js', () => ({
   canAccessUserInAssignedScope: (...args: unknown[]) =>
     mockCanAccessUserInAssignedScope(...(args as [])),
@@ -1492,5 +1499,234 @@ describe('leaveRoutes', () => {
       affected_leave_requests: 1,
       affected_users: 1
     })
+  })
+
+  it('returns 403 when a scope-all admin or the applicant admin tries to approve an admin leave request', async () => {
+    const reqId = '11111111-1111-4111-8111-111111111111'
+    const adminApplicantId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
+    const scopeAllAdminId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
+    const typeId = '22222222-2222-4222-8222-222222222222'
+
+    mockClientQuery.mockImplementation(async (sql: string) => {
+      if (sql.includes('SELECT user_id FROM leave_requests')) {
+        return { rows: [{ user_id: adminApplicantId }] }
+      }
+      if (sql.includes('FROM leave_requests r') && sql.includes('FOR UPDATE OF r')) {
+        return {
+          rows: [
+            {
+              id: reqId,
+              user_id: adminApplicantId,
+              user_role: 'admin',
+              leave_type_id: typeId,
+              start_date: '2026-12-22',
+              end_date: '2026-12-22',
+              start_half: 'full',
+              end_half: 'full',
+              total_days: 1,
+              status: 'pending',
+              code: 'casual',
+              yearly_quota: 12
+            }
+          ]
+        }
+      }
+      return { rows: [] }
+    })
+
+    // Scope-all admin tries to approve admin applicant -> 403
+    currentAuthUser = {
+      id: scopeAllAdminId,
+      email: 'scopeall@test.com',
+      name: 'Scope All Admin',
+      role: 'admin',
+      scope_mode: 'all',
+      is_active: true
+    }
+    const adminApproveRes = await request(app)
+      .post(`/api/leave/requests/${reqId}/approve`)
+      .send({ note: 'SECRET_ADMIN_NOTE' })
+    expect(adminApproveRes.status).toBe(403)
+    expect(JSON.stringify(adminApproveRes.body)).not.toContain('SECRET_ADMIN_NOTE')
+
+    // Admin applicant tries to approve own request -> 403
+    currentAuthUser = {
+      id: adminApplicantId,
+      email: 'admin@test.com',
+      name: 'Admin Applicant',
+      role: 'admin',
+      scope_mode: 'assigned',
+      is_active: true
+    }
+    const selfApproveRes = await request(app)
+      .post(`/api/leave/requests/${reqId}/approve`)
+      .send({})
+    expect(selfApproveRes.status).toBe(403)
+  })
+
+  it('returns 403 when an admin tries to reject an admin leave request, and 200 when super_admin rejects', async () => {
+    const reqId = '11111111-1111-4111-8111-111111111111'
+    const adminApplicantId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
+    const scopeAllAdminId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
+    const superAdminId = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc'
+    const typeId = '22222222-2222-4222-8222-222222222222'
+
+    mockClientQuery.mockImplementation(async (sql: string) => {
+      if (sql.includes('FROM leave_requests r') && sql.includes('FOR UPDATE OF r')) {
+        return {
+          rows: [
+            {
+              id: reqId,
+              user_id: adminApplicantId,
+              user_role: 'admin',
+              leave_type_id: typeId,
+              start_date: '2026-12-22',
+              end_date: '2026-12-22',
+              total_days: 1,
+              status: 'pending'
+            }
+          ]
+        }
+      }
+      if (sql.includes('UPDATE leave_requests')) {
+        return { rows: [{ id: reqId }] }
+      }
+      return { rows: [] }
+    })
+
+    // Scope-all admin tries to reject admin applicant -> 403
+    currentAuthUser = {
+      id: scopeAllAdminId,
+      email: 'scopeall@test.com',
+      name: 'Scope All Admin',
+      role: 'admin',
+      scope_mode: 'all',
+      is_active: true
+    }
+    const adminRejectRes = await request(app)
+      .post(`/api/leave/requests/${reqId}/reject`)
+      .send({ note: 'SECRET_REJECT_NOTE' })
+    expect(adminRejectRes.status).toBe(403)
+    expect(JSON.stringify(adminRejectRes.body)).not.toContain('SECRET_REJECT_NOTE')
+
+    // super_admin rejects admin applicant -> 200
+    currentAuthUser = {
+      id: superAdminId,
+      email: 'sa@test.com',
+      name: 'Super Admin',
+      role: 'super_admin',
+      scope_mode: 'all',
+      is_active: true
+    }
+    mockQuery.mockImplementation(async (sql: string) => {
+      if (sql.includes('FROM leave_requests r') && sql.includes('WHERE r.id = $1')) {
+        return {
+          rows: [
+            {
+              id: reqId,
+              user_id: adminApplicantId,
+              user_name: 'Admin Applicant',
+              user_email: 'admin@test.com',
+              user_role: 'admin',
+              leave_type_id: typeId,
+              leave_code: 'casual',
+              leave_name: 'Casual Leave',
+              start_date: '2026-12-22',
+              end_date: '2026-12-22',
+              start_half: 'full',
+              end_half: 'full',
+              total_days: 1,
+              reason: 'Family',
+              status: 'rejected',
+              reviewed_by: superAdminId,
+              reviewed_at: '2026-12-18T00:00:00.000Z',
+              review_note: null,
+              created_at: '2026-12-17T00:00:00.000Z'
+            }
+          ]
+        }
+      }
+      return { rows: [] }
+    })
+    const saRejectRes = await request(app).post(`/api/leave/requests/${reqId}/reject`).send({})
+    expect(saRejectRes.status).toBe(200)
+    expect(saRejectRes.body.request.status).toBe('rejected')
+  })
+
+  it('GET /leave/requests excludes admin-applicant rows for non-super_admin and includes them with canReview=true for super_admin', async () => {
+    const reqId = '11111111-1111-4111-8111-111111111111'
+    const adminApplicantId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
+    const scopeAllAdminId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
+    const superAdminId = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc'
+    const typeId = '22222222-2222-4222-8222-222222222222'
+
+    let capturedAdminSql = ''
+    mockQuery.mockImplementation(async (sql: string) => {
+      if (sql.includes('COUNT(*)::text AS cnt')) {
+        capturedAdminSql = sql
+        return { rows: [{ cnt: '0' }] }
+      }
+      return { rows: [] }
+    })
+    currentAuthUser = {
+      id: scopeAllAdminId,
+      email: 'scopeall@test.com',
+      name: 'Scope All Admin',
+      role: 'admin',
+      scope_mode: 'all',
+      is_active: true
+    }
+    const adminListRes = await request(app).get('/api/leave/requests?status=pending')
+    expect(adminListRes.status).toBe(200)
+    expect(capturedAdminSql).toContain("u.role <> 'admin'")
+
+    let capturedSuperSql = ''
+    mockQuery.mockImplementation(async (sql: string) => {
+      if (sql.includes('COUNT(*)::text AS cnt')) {
+        capturedSuperSql = sql
+        return { rows: [{ cnt: '1' }] }
+      }
+      if (sql.includes('FROM leave_requests r')) {
+        return {
+          rows: [
+            {
+              id: reqId,
+              user_id: adminApplicantId,
+              user_name: 'Admin Applicant',
+              user_email: 'admin@test.com',
+              user_role: 'admin',
+              leave_type_id: typeId,
+              leave_code: 'casual',
+              leave_name: 'Casual Leave',
+              start_date: '2026-12-22',
+              end_date: '2026-12-22',
+              start_half: 'full',
+              end_half: 'full',
+              total_days: 1,
+              reason: 'Family',
+              status: 'pending',
+              reviewed_by: null,
+              reviewed_at: null,
+              review_note: null,
+              created_at: '2026-12-17T00:00:00.000Z'
+            }
+          ]
+        }
+      }
+      return { rows: [] }
+    })
+    currentAuthUser = {
+      id: superAdminId,
+      email: 'sa@test.com',
+      name: 'Super Admin',
+      role: 'super_admin',
+      scope_mode: 'all',
+      is_active: true
+    }
+    const saListRes = await request(app).get('/api/leave/requests?status=pending')
+    expect(saListRes.status).toBe(200)
+    expect(capturedSuperSql).not.toContain("u.role <> 'admin'")
+    expect(saListRes.body.items[0].user_role).toBe('admin')
+    expect(saListRes.body.items[0].canReview).toBe(true)
   })
 })

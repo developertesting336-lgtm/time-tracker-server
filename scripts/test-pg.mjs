@@ -9,7 +9,11 @@ const extraArgs = process.argv.slice(2)
 const suites =
   extraArgs.length > 0
     ? extraArgs
-    : ['test/leaveServiceUnit.test.ts', 'test/attendanceLeaveIntegration.test.ts']
+    : [
+        'test/leaveServiceUnit.test.ts',
+        'test/attendanceLeaveIntegration.test.ts',
+        'test/notificationIntegration.test.ts'
+      ]
 
 let pgInstance = null
 let stopping = false

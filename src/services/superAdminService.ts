@@ -8,6 +8,7 @@ import { getPool } from '../db.js'
 import { getScreenshotSignedUrlTtlSeconds } from '../config.js'
 import { hashPassword, verifyPassword } from './authService.js'
 import { recordAuditLog } from './auditService.js'
+import { disconnectUserSockets } from '../socket.js'
 import { AdminPermissionsView, DEFAULT_ADMIN_PERMISSIONS, escapeLikePattern } from './scopeService.js'
 import { getScreenshotStorage } from './screenshotStorage.js'
 import { logScreenshotAccess } from './screenshotsService.js'
@@ -727,6 +728,9 @@ export async function updatePlatformUser(
     })
 
     await client.query('COMMIT')
+    if (!res.rows[0].is_active) {
+      void disconnectUserSockets(targetUserId)
+    }
     return res.rows[0]
   } catch (err) {
     try {
@@ -1155,6 +1159,7 @@ export async function deactivateAdminAccount(
     })
 
     await client.query('COMMIT')
+    void disconnectUserSockets(adminId)
     return { admin: adminRes.rows[0], unassigned_count: unassignedCount }
   } catch (err) {
     try {

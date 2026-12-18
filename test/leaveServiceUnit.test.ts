@@ -91,7 +91,7 @@ if (!testDbUrl) {
 }
 
 describePg('leaveService real-Postgres concurrency', () => {
-  it('runs the full v1..v18 migration chain on an empty database and is idempotent on second run', async () => {
+  it('runs the full v1..v19 migration chain on an empty database and is idempotent on second run', async () => {
     const adminPool = new pg.Pool({ connectionString: testDbUrl })
     const isoDbName = `tt_mig_${Date.now()}`
     await adminPool.query(`CREATE DATABASE ${isoDbName}`)
@@ -100,7 +100,7 @@ describePg('leaveService real-Postgres concurrency', () => {
     const pool = new pg.Pool({ connectionString: baseUrl.toString() })
     try {
       const { runMigrations } = await import('../src/migrations/index.js')
-      const expectedVersions = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 14, 15, 16, 17, 18]
+      const expectedVersions = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 14, 15, 16, 17, 18, 19]
       const firstRun = await runMigrations(pool)
       expect(firstRun).toEqual(expectedVersions)
 
@@ -1154,6 +1154,84 @@ describePg('leaveService real-Postgres concurrency', () => {
         await fx.pool
           .query(`DELETE FROM holidays WHERE holiday_date >= '2026-11-01'::date AND holiday_date <= '2026-11-30'::date`)
           .catch(() => {})
+        await fx.cleanup()
+      }
+    })
+
+    it('admin list excludes an admin applicant, super_admin list includes it with canReview true, admin approve gets 403', async () => {
+      const fx = await setupPgFixture()
+      try {
+        const { applyLeave, listTeamLeaveRequests, approveLeave } = await import(
+          '../src/services/leaveService.js'
+        )
+        const superAdminId = crypto.randomUUID()
+        await fx.pool.query(
+          `INSERT INTO users (id, email, name, password_hash, role, scope_mode, is_active)
+           VALUES ($1, $2, 'PG Super Admin', 'hash', 'super_admin', 'all', true)`,
+          [superAdminId, `pg-sa-${superAdminId}@test.local`]
+        )
+
+        const casualTypeRes = await fx.pool.query<{ id: string }>(
+          `SELECT id FROM leave_types WHERE code = 'casual'`
+        )
+        const casualTypeId = casualTypeRes.rows[0].id
+
+        // Pick a future weekday so applyLeave succeeds
+        const future = new Date(Date.now() + 3 * 86_400_000)
+        while (future.getUTCDay() === 0 || future.getUTCDay() === 6) {
+          future.setUTCDate(future.getUTCDate() + 1)
+        }
+        const leaveDate = future.toISOString().slice(0, 10)
+
+        const applied = await applyLeave({
+          userId: fx.adminId,
+          leaveTypeId: casualTypeId,
+          startDate: leaveDate,
+          endDate: leaveDate,
+          startHalf: 'full',
+          endHalf: 'full',
+          reason: 'Admin leave'
+        })
+
+        // Admin (scope_mode='all') list excludes admin-applicant request
+        const adminList = await listTeamLeaveRequests({
+          viewerId: fx.otherAdminId,
+          viewerRole: 'admin',
+          viewerScopeMode: 'all',
+          status: 'pending',
+          limit: 50,
+          offset: 0
+        })
+        expect(adminList.items.some((r) => r.id === applied.request.id)).toBe(false)
+
+        // super_admin list includes admin-applicant request with canReview=true
+        const saList = await listTeamLeaveRequests({
+          viewerId: superAdminId,
+          viewerRole: 'super_admin',
+          viewerScopeMode: 'all',
+          status: 'pending',
+          limit: 50,
+          offset: 0
+        })
+        const found = saList.items.find((r) => r.id === applied.request.id)
+        expect(found).toBeDefined()
+        expect(found?.user_role).toBe('admin')
+        expect(found?.canReview).toBe(true)
+
+        // Admin (scope-all) approve gets 403
+        await expect(
+          approveLeave({
+            requestId: applied.request.id,
+            actorId: fx.otherAdminId,
+            actorRole: 'admin',
+            actorScopeMode: 'all'
+          })
+        ).rejects.toMatchObject({ status: 403 })
+
+        await fx.pool.query(`DELETE FROM leave_requests WHERE id = $1`, [applied.request.id])
+        await fx.pool.query(`DELETE FROM leave_balances WHERE user_id = $1`, [fx.adminId])
+        await fx.pool.query(`DELETE FROM users WHERE id = $1`, [superAdminId])
+      } finally {
         await fx.cleanup()
       }
     })

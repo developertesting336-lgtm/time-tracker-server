@@ -548,6 +548,48 @@ export interface RefreshTokenRecord {
   created_at: Date
 }
 
+export const NOTIFICATION_LINKS = ['leave', 'holidays', 'notifications'] as const
+export const NotificationLinkSchema = z.enum(NOTIFICATION_LINKS)
+export type NotificationLink = z.infer<typeof NotificationLinkSchema>
+
+export const NotificationAudienceSchema = z.enum(['all', 'my_team', 'users'])
+export type NotificationAudience = z.infer<typeof NotificationAudienceSchema>
+
+export const SendNotificationSchema = z
+  .object({
+    title: z.string().trim().min(1, 'Title is required').max(100, 'Title max 100 characters'),
+    message: z.string().trim().min(1, 'Message is required').max(500, 'Message max 500 characters'),
+    link: NotificationLinkSchema.nullable().optional(),
+    audience: NotificationAudienceSchema,
+    user_ids: z.array(z.string().uuid('Invalid user ID')).max(200, 'Max 200 recipients').optional()
+  })
+  .superRefine((val, ctx) => {
+    if (val.audience === 'users') {
+      if (!val.user_ids || val.user_ids.length === 0) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: 'user_ids is required when audience is users',
+          path: ['user_ids']
+        })
+      }
+    }
+  })
+
+export const NotificationListQuerySchema = z.object({
+  limit: z.coerce.number().int().min(1).max(50).default(20),
+  cursor: z.string().trim().min(1).max(300).optional(),
+  unread_only: z
+    .enum(['true', 'false'])
+    .optional()
+    .transform((v) => v === 'true')
+})
+
+export const NotificationRecipientsQuerySchema = z.object({
+  search: z.string().trim().max(100).optional(),
+  limit: z.coerce.number().int().min(1).max(50).default(20),
+  cursor: z.string().trim().min(1).max(300).optional()
+})
+
 export interface DeviceRecord {
   id: string
   user_id: string | null

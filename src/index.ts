@@ -1,11 +1,14 @@
 // server/src/index.ts
 // Main entrypoint starting the HTTP server.
 
+import http from 'node:http'
 import dotenv from 'dotenv'
 import { createApp } from './app.js'
 import { initDb } from './db.js'
 import { getTrustProxySetting, validateAuthConfig } from './config.js'
+import { cleanupOldNotifications } from './services/notificationService.js'
 import { validateScreenshotStorageConfig } from './services/screenshotStorage.js'
+import { initSocketServer } from './socket.js'
 import { logError, logInfo } from './utils/logger.js'
 
 dotenv.config()
@@ -29,7 +32,16 @@ async function startServer(): Promise<void> {
   await initDb()
 
   const app = createApp()
-  app.listen(PORT, () => {
+  const httpServer = http.createServer(app)
+  initSocketServer(httpServer)
+
+  void cleanupOldNotifications()
+  const cleanupTimer = setInterval(() => {
+    void cleanupOldNotifications()
+  }, 24 * 60 * 60 * 1000)
+  cleanupTimer.unref?.()
+
+  httpServer.listen(PORT, () => {
     logInfo('server', `Time Tracker sync server listening on http://localhost:${PORT}`)
   })
 }

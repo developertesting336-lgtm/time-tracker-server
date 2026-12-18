@@ -12,7 +12,28 @@ import type {
 } from '../types.js'
 import { loadNormalizedSchedule } from './analyticsService.js'
 import { recordAuditLog } from './auditService.js'
+import {
+  type NotificationRow,
+  createNotifications,
+  emitAfterCommit,
+  getAllActiveUserIds,
+  getLeaveAppliedApproverIds
+} from './notificationService.js'
 import { appendAssignedUserScopeCondition, canAccessUserInAssignedScope, escapeLikePattern } from './scopeService.js'
+
+function formatLeaveDateSpan(startDate: string, endDate: string): string {
+  return startDate === endDate ? startDate : `${startDate} to ${endDate}`
+}
+
+export function canViewOrReviewLeaveRequest(
+  actorRole: UserRole,
+  applicantRole: UserRole
+): boolean {
+  if (applicantRole === 'admin') {
+    return actorRole === 'super_admin'
+  }
+  return true
+}
 
 export const LEAVE_POLICY_CONSTANTS = {
   SICK_LEAVE_MAX_BACKDATE_DAYS: 7
@@ -77,6 +98,8 @@ export interface LeaveRequestItem {
   user_id: string
   user_name?: string
   user_email?: string
+  user_role?: UserRole
+  canReview?: boolean
   leave_type_id: string
   leave_code: LeaveCode
   leave_name: string
@@ -1169,6 +1192,7 @@ export async function applyLeave(input: {
 
   const client = await pool.connect()
   let createdId = ''
+  let notificationsToEmit: NotificationRow[] = []
   try {
     await client.query('BEGIN')
     await client.query('SELECT pg_advisory_xact_lock(hashtext($1::text))', [input.userId])
@@ -1266,6 +1290,22 @@ export async function applyLeave(input: {
       )
     }
 
+    const approverIds = await getLeaveAppliedApproverIds(client, input.userId)
+    if (approverIds.length > 0) {
+      const applicantRes = await client.query<{ name: string }>(
+        `SELECT name FROM users WHERE id = $1`,
+        [input.userId]
+      )
+      const applicantName = applicantRes.rows[0]?.name ?? 'An employee'
+      notificationsToEmit = await createNotifications(client, approverIds, {
+        type: 'leave_applied',
+        title: 'New leave request',
+        message: `${applicantName} applied for leave (${formatLeaveDateSpan(input.startDate, input.endDate)}).`,
+        link: 'leave',
+        sender: null
+      })
+    }
+
     await client.query('COMMIT')
   } catch (err) {
     await client.query('ROLLBACK').catch(() => {})
@@ -1274,16 +1314,21 @@ export async function applyLeave(input: {
     client.release()
   }
 
+  await emitAfterCommit(notificationsToEmit)
   return { request: await getLeaveRequestById(createdId) }
 }
 
-async function getLeaveRequestById(requestId: string): Promise<LeaveRequestItem> {
+async function getLeaveRequestById(
+  requestId: string,
+  actor?: { id: string; role: UserRole }
+): Promise<LeaveRequestItem> {
   const pool = requirePgPool()
   const res = await pool.query<{
     id: string
     user_id: string
     user_name: string
     user_email: string
+    user_role: UserRole
     leave_type_id: string
     leave_code: LeaveCode
     leave_name: string
@@ -1300,7 +1345,7 @@ async function getLeaveRequestById(requestId: string): Promise<LeaveRequestItem>
     created_at: Date | string
   }>(
     `SELECT
-       r.id, r.user_id, u.name AS user_name, u.email AS user_email,
+       r.id, r.user_id, u.name AS user_name, u.email AS user_email, u.role AS user_role,
        r.leave_type_id, lt.code AS leave_code, lt.name AS leave_name,
        r.start_date::text AS start_date, r.end_date::text AS end_date,
        r.start_half, r.end_half, r.total_days, r.reason, r.status,
@@ -1313,11 +1358,18 @@ async function getLeaveRequestById(requestId: string): Promise<LeaveRequestItem>
   )
   if (res.rows.length === 0) throw new LeaveServiceError(404, 'Leave request not found')
   const r = res.rows[0]
+  if (actor && actor.id !== r.user_id && !canViewOrReviewLeaveRequest(actor.role, r.user_role)) {
+    throw new LeaveServiceError(
+      403,
+      'Forbidden: only super_admin can view or review admin leave requests'
+    )
+  }
   return {
     id: r.id,
     user_id: r.user_id,
     user_name: r.user_name,
     user_email: r.user_email,
+    user_role: r.user_role,
     leave_type_id: r.leave_type_id,
     leave_code: r.leave_code,
     leave_name: r.leave_name,
@@ -1347,6 +1399,7 @@ export async function approveLeave(input: {
   const currentLocalYear = Number(nowLocal.date.slice(0, 4))
 
   const client = await pool.connect()
+  let notificationsToEmit: NotificationRow[] = []
   try {
     await client.query('BEGIN')
     const ownerRes = await client.query<{ user_id: string }>(
@@ -1363,6 +1416,7 @@ export async function approveLeave(input: {
     const reqRes = await client.query<{
       id: string
       user_id: string
+      user_role: UserRole
       leave_type_id: string
       start_date: string
       end_date: string
@@ -1373,11 +1427,12 @@ export async function approveLeave(input: {
       code: LeaveCode
       yearly_quota: string | number
     }>(
-      `SELECT r.id, r.user_id, r.leave_type_id,
+      `SELECT r.id, r.user_id, u.role AS user_role, r.leave_type_id,
               r.start_date::text AS start_date, r.end_date::text AS end_date,
               r.start_half, r.end_half, r.total_days, r.status,
               lt.code, lp.yearly_quota
        FROM leave_requests r
+       INNER JOIN users u ON u.id = r.user_id
        INNER JOIN leave_types lt ON lt.id = r.leave_type_id
        INNER JOIN leave_policies lp ON lp.leave_type_id = lt.id
        WHERE r.id = $1
@@ -1388,6 +1443,13 @@ export async function approveLeave(input: {
       throw new LeaveServiceError(404, 'Leave request not found')
     }
     const req = reqRes.rows[0]
+
+    if (!canViewOrReviewLeaveRequest(input.actorRole, req.user_role)) {
+      throw new LeaveServiceError(
+        403,
+        'Forbidden: only super_admin can approve or reject admin leave requests'
+      )
+    }
 
     const allowed = await canAccessUserInAssignedScope(
       input.actorId,
@@ -1470,6 +1532,14 @@ export async function approveLeave(input: {
       client
     })
 
+    notificationsToEmit = await createNotifications(client, [req.user_id], {
+      type: 'leave_approved',
+      title: 'Leave request approved',
+      message: `Your leave request (${formatLeaveDateSpan(startDate, endDate)}) was approved.`,
+      link: 'leave',
+      sender: null
+    })
+
     await client.query('COMMIT')
   } catch (err) {
     await client.query('ROLLBACK').catch(() => {})
@@ -1478,7 +1548,10 @@ export async function approveLeave(input: {
     client.release()
   }
 
-  return { request: await getLeaveRequestById(input.requestId) }
+  await emitAfterCommit(notificationsToEmit)
+  return {
+    request: await getLeaveRequestById(input.requestId, { id: input.actorId, role: input.actorRole })
+  }
 }
 
 export async function rejectLeave(input: {
@@ -1490,28 +1563,39 @@ export async function rejectLeave(input: {
 }): Promise<{ request: LeaveRequestItem }> {
   const pool = requirePgPool()
   const client = await pool.connect()
+  let notificationsToEmit: NotificationRow[] = []
   try {
     await client.query('BEGIN')
     const reqRes = await client.query<{
       id: string
       user_id: string
+      user_role: UserRole
       leave_type_id: string
       start_date: string
       end_date: string
       total_days: string | number
       status: LeaveRequestStatus
     }>(
-      `SELECT id, user_id, leave_type_id, start_date::text AS start_date, end_date::text AS end_date,
-              total_days, status
-       FROM leave_requests
-       WHERE id = $1
-       FOR UPDATE`,
+      `SELECT r.id, r.user_id, u.role AS user_role, r.leave_type_id,
+              r.start_date::text AS start_date, r.end_date::text AS end_date,
+              r.total_days, r.status
+       FROM leave_requests r
+       INNER JOIN users u ON u.id = r.user_id
+       WHERE r.id = $1
+       FOR UPDATE OF r`,
       [input.requestId]
     )
     if (reqRes.rows.length === 0) {
       throw new LeaveServiceError(404, 'Leave request not found')
     }
     const req = reqRes.rows[0]
+
+    if (!canViewOrReviewLeaveRequest(input.actorRole, req.user_role)) {
+      throw new LeaveServiceError(
+        403,
+        'Forbidden: only super_admin can approve or reject admin leave requests'
+      )
+    }
 
     const allowed = await canAccessUserInAssignedScope(
       input.actorId,
@@ -1557,6 +1641,14 @@ export async function rejectLeave(input: {
       client
     })
 
+    notificationsToEmit = await createNotifications(client, [req.user_id], {
+      type: 'leave_rejected',
+      title: 'Leave request rejected',
+      message: `Your leave request (${formatLeaveDateSpan(req.start_date.slice(0, 10), req.end_date.slice(0, 10))}) was rejected.`,
+      link: 'leave',
+      sender: null
+    })
+
     await client.query('COMMIT')
   } catch (err) {
     await client.query('ROLLBACK').catch(() => {})
@@ -1565,7 +1657,10 @@ export async function rejectLeave(input: {
     client.release()
   }
 
-  return { request: await getLeaveRequestById(input.requestId) }
+  await emitAfterCommit(notificationsToEmit)
+  return {
+    request: await getLeaveRequestById(input.requestId, { id: input.actorId, role: input.actorRole })
+  }
 }
 
 export async function cancelLeave(input: {
@@ -1579,6 +1674,7 @@ export async function cancelLeave(input: {
   const todayLocal = nowLocal.date
 
   const client = await pool.connect()
+  let notificationsToEmit: NotificationRow[] = []
   try {
     await client.query('BEGIN')
     const ownerRes = await client.query<{ user_id: string }>(
@@ -1670,6 +1766,14 @@ export async function cancelLeave(input: {
         },
         client
       })
+
+      notificationsToEmit = await createNotifications(client, [req.user_id], {
+        type: 'leave_cancelled',
+        title: 'Leave request cancelled',
+        message: `Your leave request (${formatLeaveDateSpan(startDate, req.end_date.slice(0, 10))}) was cancelled by an admin.`,
+        link: 'leave',
+        sender: null
+      })
     }
 
     await client.query('COMMIT')
@@ -1680,7 +1784,10 @@ export async function cancelLeave(input: {
     client.release()
   }
 
-  return { request: await getLeaveRequestById(input.requestId) }
+  await emitAfterCommit(notificationsToEmit)
+  return {
+    request: await getLeaveRequestById(input.requestId, { id: input.actorId, role: input.actorRole })
+  }
 }
 
 export interface AllocateSkippedBelowCommitted {
@@ -2179,6 +2286,7 @@ export async function listMyLeaveRequests(input: {
   const res = await pool.query<{
     id: string
     user_id: string
+    user_role: UserRole
     leave_type_id: string
     leave_code: LeaveCode
     leave_name: string
@@ -2195,11 +2303,12 @@ export async function listMyLeaveRequests(input: {
     created_at: Date | string
   }>(
     `SELECT
-       r.id, r.user_id, r.leave_type_id, lt.code AS leave_code, lt.name AS leave_name,
+       r.id, r.user_id, u.role AS user_role, r.leave_type_id, lt.code AS leave_code, lt.name AS leave_name,
        r.start_date::text AS start_date, r.end_date::text AS end_date,
        r.start_half, r.end_half, r.total_days, r.reason, r.status,
        r.reviewed_by, r.reviewed_at, r.review_note, r.created_at
      FROM leave_requests r
+     INNER JOIN users u ON u.id = r.user_id
      INNER JOIN leave_types lt ON lt.id = r.leave_type_id
      WHERE ${whereSql}
      ORDER BY r.created_at DESC
@@ -2215,6 +2324,7 @@ export async function listMyLeaveRequests(input: {
     items: res.rows.map((r) => ({
       id: r.id,
       user_id: r.user_id,
+      user_role: r.user_role,
       leave_type_id: r.leave_type_id,
       leave_code: r.leave_code,
       leave_name: r.leave_name,
@@ -2267,6 +2377,9 @@ export async function listTeamLeaveRequests(input: {
     params.push(input.year)
     conditions.push(`EXTRACT(YEAR FROM r.start_date)::int = $${params.length}`)
   }
+  if (!canViewOrReviewLeaveRequest(input.viewerRole, 'admin')) {
+    conditions.push(`u.role <> 'admin'`)
+  }
   const whereSql = conditions.join(' AND ')
 
   const countRes = await pool.query<{ cnt: string }>(
@@ -2284,6 +2397,7 @@ export async function listTeamLeaveRequests(input: {
     user_id: string
     user_name: string
     user_email: string
+    user_role: UserRole
     leave_type_id: string
     leave_code: LeaveCode
     leave_name: string
@@ -2300,7 +2414,7 @@ export async function listTeamLeaveRequests(input: {
     created_at: Date | string
   }>(
     `SELECT
-       r.id, r.user_id, u.name AS user_name, u.email AS user_email,
+       r.id, r.user_id, u.name AS user_name, u.email AS user_email, u.role AS user_role,
        r.leave_type_id, lt.code AS leave_code, lt.name AS leave_name,
        r.start_date::text AS start_date, r.end_date::text AS end_date,
        r.start_half, r.end_half, r.total_days, r.reason, r.status,
@@ -2321,11 +2435,17 @@ export async function listTeamLeaveRequests(input: {
     limit: input.limit,
     offset: input.offset,
     items: res.rows.map((r) => {
+      const canReview =
+        r.status === 'pending' &&
+        (input.viewerRole === 'super_admin' || input.viewerRole === 'admin') &&
+        canViewOrReviewLeaveRequest(input.viewerRole, r.user_role)
       const item: LeaveRequestItem = {
         id: r.id,
         user_id: r.user_id,
         user_name: r.user_name,
         user_email: r.user_email,
+        user_role: r.user_role,
+        canReview,
         leave_type_id: r.leave_type_id,
         leave_code: r.leave_code,
         leave_name: r.leave_name,
@@ -2606,7 +2726,16 @@ export async function createHoliday(input: {
         },
         client
       })
+      const recipientIds = await getAllActiveUserIds(client, input.actorId)
+      const notificationsToEmit = await createNotifications(client, recipientIds, {
+        type: 'holiday_changed',
+        title: 'Holiday added',
+        message: `${row.name} (${row.holiday_date.slice(0, 10)}) was added to the holiday calendar.`,
+        link: 'holidays',
+        sender: null
+      })
       await client.query('COMMIT')
+      await emitAfterCommit(notificationsToEmit)
       return {
         holiday: {
           id: row.id,
@@ -2688,7 +2817,16 @@ export async function createHoliday(input: {
         },
         client
       })
+      const recipientIds = await getAllActiveUserIds(client, input.actorId)
+      const notificationsToEmit = await createNotifications(client, recipientIds, {
+        type: 'holiday_changed',
+        title: 'Holidays added',
+        message: `${items.length} holiday(s) were added (${items[0].holiday_date} to ${items[items.length - 1].holiday_date}).`,
+        link: 'holidays',
+        sender: null
+      })
       await client.query('COMMIT')
+      await emitAfterCommit(notificationsToEmit)
       return { holidays: items, skipped_dates: skippedDates }
     } catch (err) {
       await client.query('ROLLBACK').catch(() => {})
@@ -2753,7 +2891,16 @@ export async function createHoliday(input: {
       },
       client
     })
+    const recipientIds = await getAllActiveUserIds(client, input.actorId)
+    const notificationsToEmit = await createNotifications(client, recipientIds, {
+      type: 'holiday_changed',
+      title: 'Holidays added',
+      message: `${items.length} holiday(s) were added (${dates[0]} to ${dates[dates.length - 1]}).`,
+      link: 'holidays',
+      sender: null
+    })
     await client.query('COMMIT')
+    await emitAfterCommit(notificationsToEmit)
     return { holidays: items }
   } catch (err) {
     await client.query('ROLLBACK').catch(() => {})
@@ -2895,7 +3042,16 @@ export async function updateHoliday(input: {
       },
       client
     })
+    const recipientIds = await getAllActiveUserIds(client, input.actorId)
+    const notificationsToEmit = await createNotifications(client, recipientIds, {
+      type: 'holiday_changed',
+      title: 'Holiday updated',
+      message: `${row.name} (${row.holiday_date.slice(0, 10)}) was updated on the holiday calendar.`,
+      link: 'holidays',
+      sender: null
+    })
     await client.query('COMMIT')
+    await emitAfterCommit(notificationsToEmit)
     return {
       holiday: {
         id: row.id,
@@ -2962,7 +3118,16 @@ export async function deleteHoliday(input: {
       },
       client
     })
+    const recipientIds = await getAllActiveUserIds(client, input.actorId)
+    const notificationsToEmit = await createNotifications(client, recipientIds, {
+      type: 'holiday_changed',
+      title: 'Holiday removed',
+      message: `The holiday on ${holidayDate} was removed from the holiday calendar.`,
+      link: 'holidays',
+      sender: null
+    })
     await client.query('COMMIT')
+    await emitAfterCommit(notificationsToEmit)
     return {
       deleted: true,
       id: input.holidayId,
@@ -3049,7 +3214,16 @@ export async function bulkDeleteHolidays(input: {
       },
       client
     })
+    const recipientIds = await getAllActiveUserIds(client, input.actorId)
+    const notificationsToEmit = await createNotifications(client, recipientIds, {
+      type: 'holiday_changed',
+      title: 'Holidays removed',
+      message: `${foundIds.length} holiday(s) were removed from the holiday calendar.`,
+      link: 'holidays',
+      sender: null
+    })
     await client.query('COMMIT')
+    await emitAfterCommit(notificationsToEmit)
     return {
       deleted: true,
       deleted_count: foundIds.length,

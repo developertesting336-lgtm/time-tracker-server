@@ -715,6 +715,42 @@ export const MIGRATIONS: Migration[] = [
         END IF;
       END $$;
     `
+  },
+  {
+    version: 19,
+    name: 'notifications',
+    sql: `
+      CREATE TABLE IF NOT EXISTS notifications (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        type TEXT NOT NULL,
+        title TEXT NOT NULL CHECK (char_length(title) BETWEEN 1 AND 100),
+        message TEXT NOT NULL CHECK (char_length(message) BETWEEN 1 AND 500),
+        link TEXT,
+        sender_id UUID REFERENCES users(id) ON DELETE SET NULL,
+        sender_name TEXT,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        read_at TIMESTAMPTZ
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_notifications_user_created_id
+        ON notifications(user_id, created_at DESC, id DESC);
+
+      CREATE INDEX IF NOT EXISTS idx_notifications_user_unread
+        ON notifications(user_id)
+        WHERE read_at IS NULL;
+
+      ALTER TABLE notifications ENABLE ROW LEVEL SECURITY;
+
+      DO $$ BEGIN
+        IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon') THEN
+          REVOKE ALL ON TABLE notifications FROM anon;
+        END IF;
+        IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticated') THEN
+          REVOKE ALL ON TABLE notifications FROM authenticated;
+        END IF;
+      END $$;
+    `
   }
 ]
 
