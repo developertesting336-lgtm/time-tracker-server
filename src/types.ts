@@ -552,8 +552,13 @@ export const NOTIFICATION_LINKS = ['leave', 'holidays', 'notifications'] as cons
 export const NotificationLinkSchema = z.enum(NOTIFICATION_LINKS)
 export type NotificationLink = z.infer<typeof NotificationLinkSchema>
 
+export const NOTIFICATION_AUDIENCES = ['all', 'my_team', 'users'] as const
 export const NotificationAudienceSchema = z.enum(['all', 'my_team', 'users'])
 export type NotificationAudience = z.infer<typeof NotificationAudienceSchema>
+
+export const NOTIFICATION_SEND_TYPES = ['general', 'meeting', 'announcement'] as const
+export const NotificationSendTypeSchema = z.enum(NOTIFICATION_SEND_TYPES)
+export type NotificationSendType = z.infer<typeof NotificationSendTypeSchema>
 
 export const SendNotificationSchema = z
   .object({
@@ -561,6 +566,7 @@ export const SendNotificationSchema = z
     message: z.string().trim().min(1, 'Message is required').max(500, 'Message max 500 characters'),
     link: NotificationLinkSchema.nullable().optional(),
     audience: NotificationAudienceSchema,
+    type: NotificationSendTypeSchema.optional().default('general'),
     user_ids: z.array(z.string().uuid('Invalid user ID')).max(200, 'Max 200 recipients').optional()
   })
   .superRefine((val, ctx) => {

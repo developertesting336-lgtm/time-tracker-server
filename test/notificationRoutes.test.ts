@@ -185,7 +185,8 @@ describe('notificationRoutes', () => {
               read_at: null
             }
           ]
-        }) // INSERT
+        }) // INSERT recipients
+        .mockResolvedValueOnce({ rows: [] }) // INSERT sender pre-read copy
         .mockResolvedValueOnce({}) // COMMIT
       mockQuery.mockResolvedValueOnce({ rows: [{ user_id: USER_2, unread_count: i + 1 }] })
 
@@ -216,5 +217,89 @@ describe('notificationRoutes', () => {
       audience: 'all'
     })
     expect(limitedRes.status).toBe(429)
+  })
+
+  it('validates type (general/meeting/announcement), maps general to custom_message, and keeps user role 403', async () => {
+    const freshAdminId = '88888888-8888-4888-8888-888888888888'
+
+    // user role gets 403 for all three types
+    currentAuthUser = {
+      id: USER_2,
+      email: 'u@example.com',
+      name: 'Employee',
+      role: 'user',
+      scope_mode: 'all',
+      is_active: true
+    }
+    for (const type of ['general', 'meeting', 'announcement']) {
+      const res = await request(app).post('/api/notifications/send').send({
+        title: 'Hi',
+        message: 'Body',
+        audience: 'all',
+        type
+      })
+      expect(res.status).toBe(403)
+    }
+
+    // admin: invalid type -> 400
+    currentAuthUser = {
+      id: freshAdminId,
+      email: 'admin2@example.com',
+      name: 'Admin Two',
+      role: 'admin',
+      scope_mode: 'all',
+      is_active: true
+    }
+    const badRes = await request(app).post('/api/notifications/send').send({
+      title: 'Hi',
+      message: 'Body',
+      audience: 'all',
+      type: 'invalid_label'
+    })
+    expect(badRes.status).toBe(400)
+
+    // admin: general -> custom_message, meeting -> meeting, announcement -> announcement
+    const expectedMap: Array<[string, string]> = [
+      ['general', 'custom_message'],
+      ['meeting', 'meeting'],
+      ['announcement', 'announcement']
+    ]
+    for (const [sentType, dbType] of expectedMap) {
+      let insertedType: unknown = null
+      mockClientQuery.mockImplementation(async (sql: string, params?: unknown[]) => {
+        if (sql.includes('INSERT INTO notifications') && sql.includes('ANY($1::uuid[])')) {
+          insertedType = params?.[1]
+          return {
+            rows: [
+              {
+                id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+                user_id: USER_2,
+                type: dbType,
+                title: 'Hi',
+                message: 'Body',
+                link: null,
+                sender_id: freshAdminId,
+                sender_name: 'Admin Two',
+                created_at: '2026-12-21T00:00:00.000000+00',
+                read_at: null
+              }
+            ]
+          }
+        }
+        if (sql.includes('INSERT INTO notifications')) return { rows: [] }
+        if (sql.includes('FROM users')) return { rows: [{ id: USER_2 }] }
+        return { rows: [] }
+      })
+      mockQuery.mockResolvedValue({ rows: [{ user_id: USER_2, unread_count: 1 }] })
+
+      const okRes = await request(app).post('/api/notifications/send').send({
+        title: 'Hi',
+        message: 'Body',
+        audience: 'all',
+        type: sentType
+      })
+      expect(okRes.status).toBe(201)
+      expect(insertedType).toBe(dbType)
+    }
   })
 })

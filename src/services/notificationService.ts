@@ -186,9 +186,9 @@ export async function getAllActiveUserIds(
 ): Promise<string[]> {
   const res = excludeUserId
     ? await client.query<{ id: string }>(
-        `SELECT id FROM users WHERE is_active = true AND id <> $1::uuid`,
-        [excludeUserId]
-      )
+      `SELECT id FROM users WHERE is_active = true AND id <> $1::uuid`,
+      [excludeUserId]
+    )
     : await client.query<{ id: string }>(`SELECT id FROM users WHERE is_active = true`)
   return res.rows.map((r) => r.id)
 }
@@ -367,12 +367,21 @@ export async function sendNotification(input: {
   message: string
   link?: NotificationLink | null
   audience: NotificationAudience
+  type?: 'general' | 'meeting' | 'announcement'
   userIds?: string[]
 }): Promise<{ sent_count: number; excluded_count: number }> {
   const pool = requirePgPool()
   const client = await pool.connect()
   let createdRows: NotificationRow[] = []
   let excludedCount = 0
+
+  const sendTypeLabel = input.type ?? 'general'
+  const dbType =
+    sendTypeLabel === 'meeting'
+      ? 'meeting'
+      : sendTypeLabel === 'announcement'
+        ? 'announcement'
+        : 'custom_message'
 
   try {
     await client.query('BEGIN')
@@ -384,13 +393,37 @@ export async function sendNotification(input: {
     })
     excludedCount = resolved.excludedCount
 
-    createdRows = await createNotifications(client, resolved.recipientIds, {
-      type: 'custom_message',
+    const otherRecipientIds = resolved.recipientIds.filter((id) => id !== input.senderId)
+
+    createdRows = await createNotifications(client, otherRecipientIds, {
+      type: dbType,
       title: input.title,
       message: input.message,
       link: input.link ?? null,
       sender: { id: input.senderId, name: input.senderName }
     })
+
+    // Insert one pre-read copy for the sender (excluded from createdRows so no socket event / unread badge).
+    const cleanTitle = input.title.trim().slice(0, 100)
+    const cleanMessage = input.message.trim().slice(0, 500)
+    if (cleanTitle && cleanMessage) {
+      await client.query(
+        `INSERT INTO notifications (user_id, type, title, message, link, sender_id, sender_name, read_at)
+         SELECT u.id, $2::text, $3::text, $4::text, $5::text, $6::uuid, $7::text, NOW()
+         FROM users u
+         WHERE u.id = $1::uuid
+           AND u.is_active = true`,
+        [
+          input.senderId,
+          dbType,
+          cleanTitle,
+          cleanMessage,
+          input.link ?? null,
+          input.senderId,
+          input.senderName
+        ]
+      )
+    }
 
     await recordAuditLog({
       actorId: input.senderId,
@@ -400,14 +433,14 @@ export async function sendNotification(input: {
       metadata: {
         audience: input.audience,
         recipient_count: createdRows.length,
-        title: input.title.trim().slice(0, 100)
+        title: cleanTitle
       },
       client
     })
 
     await client.query('COMMIT')
   } catch (err) {
-    await client.query('ROLLBACK').catch(() => {})
+    await client.query('ROLLBACK').catch(() => { })
     throw err
   } finally {
     client.release()

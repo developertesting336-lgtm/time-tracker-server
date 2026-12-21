@@ -202,6 +202,7 @@ notificationRouter.post(
           message: parsed.data.message,
           link: parsed.data.link ?? null,
           audience: parsed.data.audience,
+          type: parsed.data.type,
           userIds: parsed.data.user_ids
         })
       )

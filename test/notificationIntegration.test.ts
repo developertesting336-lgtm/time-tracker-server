@@ -199,7 +199,9 @@ describePg('Notifications real-Postgres & Socket.IO integration', () => {
       })
       expect(allSend.sent_count).toBe(allPreview.recipient_count)
       const adminList = await listNotifications({ userId: fx.adminId, limit: 20 })
-      expect(adminList.items).toHaveLength(0)
+      expect(adminList.items).toHaveLength(3)
+      expect(adminList.items.every((n) => n.read_at !== null && n.sender_id === fx.adminId)).toBe(true)
+      expect((await getUnreadCount(fx.adminId)).unread_count).toBe(0)
 
       // 4. Own-rows-only + idempotent markRead + readAll + unreadCount
       const inList = await listNotifications({ userId: fx.inUserId, limit: 20 })
@@ -469,6 +471,100 @@ describePg('Notifications real-Postgres & Socket.IO integration', () => {
       await fx.cleanup()
     }
   })
+
+  it('sender pre-read copy: inserts one read row for sender, keeps unread_count unchanged, creates single row when sender is in userIds, and emits no socket event to sender', async () => {
+    const fx = await setupUsersFixture()
+    const { createApp } = await import('../src/app.js')
+    const { closeSocketServer, initSocketServer } = await import('../src/socket.js')
+    const { sendNotification, listNotifications, getUnreadCount } = await import(
+      '../src/services/notificationService.js'
+    )
+
+    const app = createApp()
+    const server = http.createServer(app)
+    initSocketServer(server)
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()))
+    const addr = server.address() as { port: number }
+    const baseUrl = `http://127.0.0.1:${addr.port}`
+    const secret = process.env.JWT_SECRET!
+
+    const adminToken = jwt.sign(
+      { sub: fx.adminId, role: 'admin', did: 'test-device-sender', type: 'access' },
+      secret,
+      { expiresIn: '1h' }
+    )
+    const userToken = jwt.sign(
+      { sub: fx.inUserId, role: 'user', did: 'test-device-recip', type: 'access' },
+      secret,
+      { expiresIn: '1h' }
+    )
+
+    const sAdmin = createSocketClient(baseUrl, {
+      path: '/socket.io',
+      auth: { token: adminToken },
+      reconnection: false
+    })
+    const sUser = createSocketClient(baseUrl, {
+      path: '/socket.io',
+      auth: { token: userToken },
+      reconnection: false
+    })
+
+    try {
+      await Promise.all([
+        new Promise<void>((r, rej) => {
+          sAdmin.on('connect', () => r())
+          sAdmin.on('connect_error', (err) => rej(err))
+        }),
+        new Promise<void>((r, rej) => {
+          sUser.on('connect', () => r())
+          sUser.on('connect_error', (err) => rej(err))
+        })
+      ])
+
+      const adminEvents: unknown[] = []
+      const userEvents: unknown[] = []
+      sAdmin.on('notification:new', (p) => adminEvents.push(p))
+      sUser.on('notification:new', (p) => userEvents.push(p))
+
+      const sendRes = await sendNotification({
+        senderId: fx.adminId,
+        senderName: 'Admin Sender',
+        senderRole: 'admin',
+        title: 'Admin Meeting',
+        message: 'Body for team',
+        audience: 'users',
+        type: 'meeting',
+        userIds: [fx.adminId, fx.inUserId, fx.outUserId]
+      })
+      expect(sendRes.sent_count).toBe(2)
+
+      await new Promise((r) => setTimeout(r, 150))
+      expect(adminEvents).toHaveLength(0)
+      expect(userEvents).toHaveLength(1)
+
+      // Sender has exactly ONE copy, already read, unread count unchanged
+      const adminInbox = await listNotifications({ userId: fx.adminId, limit: 20 })
+      const senderCopies = adminInbox.items.filter((n) => n.title === 'Admin Meeting')
+      expect(senderCopies).toHaveLength(1)
+      expect(senderCopies[0].read_at).not.toBeNull()
+      expect(senderCopies[0].sender_id).toBe(fx.adminId)
+      expect(senderCopies[0].type).toBe('meeting')
+      expect((await getUnreadCount(fx.adminId)).unread_count).toBe(0)
+
+      // Recipients still receive unread normally
+      const inInbox = await listNotifications({ userId: fx.inUserId, limit: 20 })
+      expect(inInbox.items.some((n) => n.title === 'Admin Meeting' && n.read_at === null)).toBe(true)
+      expect((await getUnreadCount(fx.inUserId)).unread_count).toBe(1)
+    } finally {
+      sAdmin.disconnect()
+      sUser.disconnect()
+      await closeSocketServer()
+      server.closeAllConnections?.()
+      await new Promise<void>((r) => server.close(() => r()))
+      await fx.cleanup()
+    }
+  }, 15000)
 
   it('real Socket.IO: enforces JWT auth, isolates rooms per user, and disconnects deactivated users', async () => {
     const fx = await setupUsersFixture()
