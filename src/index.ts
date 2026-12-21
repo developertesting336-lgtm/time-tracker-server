@@ -4,12 +4,12 @@
 import http from 'node:http'
 import dotenv from 'dotenv'
 import { createApp } from './app.js'
-import { initDb } from './db.js'
+import { getPool, initDb } from './db.js'
 import { getTrustProxySetting, validateAuthConfig } from './config.js'
 import { cleanupOldNotifications } from './services/notificationService.js'
 import { startAnnouncementScheduler } from './services/announcementService.js'
 import { validateScreenshotStorageConfig } from './services/screenshotStorage.js'
-import { initSocketServer } from './socket.js'
+import { closeSocketServer, initSocketServer } from './socket.js'
 import { logError, logInfo } from './utils/logger.js'
 
 dotenv.config()
@@ -48,11 +48,19 @@ async function startServer(): Promise<void> {
     stopAnnouncementScheduler = startAnnouncementScheduler(60_000)
   })
 
+  let shuttingDown = false
   for (const sig of ['SIGINT', 'SIGTERM'] as const) {
     process.on(sig, () => {
+      if (shuttingDown) return
+      shuttingDown = true
       stopAnnouncementScheduler?.()
       clearInterval(cleanupTimer)
-      httpServer.close(() => process.exit(0))
+      void (async () => {
+        await closeSocketServer().catch(() => {})
+        await new Promise<void>((resolve) => httpServer.close(() => resolve()))
+        await getPool()?.end().catch(() => {})
+        process.exit(0)
+      })()
     })
   }
 }

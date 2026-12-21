@@ -672,4 +672,87 @@ describePg('Announcements real-Postgres integration', () => {
       await fx.cleanup()
     }
   })
+
+  it('14. audit_logs records create, update, and delete with actor/target/category/audience and never title or body', async () => {
+    const fx = await setupUsersFixture()
+    try {
+      const { createAnnouncement, updateAnnouncement, deleteAnnouncement } = await import(
+        '../src/services/announcementService.js'
+      )
+
+      const secretTitle = 'TOP_SECRET_ANN_TITLE_999'
+      const secretBody = 'TOP_SECRET_ANN_BODY_888'
+      const editedTitle = 'EDITED_SECRET_TITLE_777'
+      const editedBody = 'EDITED_SECRET_BODY_666'
+
+      const created = await createAnnouncement({
+        actorId: fx.saId,
+        actorRole: 'super_admin',
+        title: secretTitle,
+        body: secretBody,
+        category: 'policy',
+        is_pinned: false,
+        is_important: false,
+        audience_type: 'everyone'
+      })
+
+      await updateAnnouncement({
+        actorId: fx.saId,
+        actorRole: 'super_admin',
+        announcementId: created.announcement.id,
+        title: editedTitle,
+        body: editedBody,
+        category: 'hr'
+      })
+
+      await deleteAnnouncement({
+        actorId: fx.saId,
+        actorRole: 'super_admin',
+        announcementId: created.announcement.id
+      })
+
+      const auditRes = await pool.query<{
+        action: string
+        actor_id: string
+        target_type: string
+        target_id: string
+        metadata: Record<string, unknown>
+      }>(
+        `SELECT action, actor_id, target_type, target_id, metadata
+         FROM audit_logs
+         WHERE target_type = 'announcement' AND target_id = $1
+         ORDER BY created_at ASC`,
+        [created.announcement.id]
+      )
+
+      expect(auditRes.rows.map((r) => r.action)).toEqual([
+        'announcement.create',
+        'announcement.update',
+        'announcement.delete'
+      ])
+      expect(auditRes.rows.every((r) => r.actor_id === fx.saId)).toBe(true)
+      expect(auditRes.rows[0].metadata).toMatchObject({
+        actor_role: 'super_admin',
+        category: 'policy',
+        audience_type: 'everyone'
+      })
+      expect(auditRes.rows[1].metadata).toMatchObject({
+        actor_role: 'super_admin',
+        category: 'hr',
+        audience_type: 'everyone'
+      })
+      expect(auditRes.rows[2].metadata).toMatchObject({
+        actor_role: 'super_admin',
+        category: 'hr'
+      })
+
+      const serialized = JSON.stringify(auditRes.rows)
+      expect(serialized).not.toContain(secretTitle)
+      expect(serialized).not.toContain(secretBody)
+      expect(serialized).not.toContain(editedTitle)
+      expect(serialized).not.toContain(editedBody)
+    } finally {
+      await fx.cleanup()
+    }
+  })
 })
