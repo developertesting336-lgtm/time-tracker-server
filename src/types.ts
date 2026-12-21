@@ -232,9 +232,9 @@ const HH_MM_REGEX = /^([01]\d|2[0-3]):[0-5]\d$/
 
 export const UpdateAttendanceScheduleSchema = z
   .object({
-    start_time: z.string().regex(HH_MM_REGEX, 'start_time must be HH:MM (00:00–23:59)'),
-    end_time: z.string().regex(HH_MM_REGEX, 'end_time must be HH:MM (00:00–23:59)'),
-    grace_minutes: z.number().int().min(0, 'grace_minutes must be 0–120').max(120, 'grace_minutes must be 0–120'),
+    start_time: z.string().regex(HH_MM_REGEX, 'start_time must be HH:MM (00:00â€“23:59)'),
+    end_time: z.string().regex(HH_MM_REGEX, 'end_time must be HH:MM (00:00â€“23:59)'),
+    grace_minutes: z.number().int().min(0, 'grace_minutes must be 0â€“120').max(120, 'grace_minutes must be 0â€“120'),
     working_days: z
       .array(z.number().int().min(1).max(7))
       .min(1, 'At least one working day is required')
@@ -252,13 +252,13 @@ export const UpdateAttendanceScheduleSchema = z
     standard_daily_minutes: z
       .number()
       .int()
-      .min(30, 'standard_daily_minutes must be 30–1440')
-      .max(1440, 'standard_daily_minutes must be 30–1440'),
+      .min(30, 'standard_daily_minutes must be 30â€“1440')
+      .max(1440, 'standard_daily_minutes must be 30â€“1440'),
     min_entry_seconds: z
       .number()
       .int()
-      .min(0, 'min_entry_seconds must be 0–3600')
-      .max(3600, 'min_entry_seconds must be 0–3600')
+      .min(0, 'min_entry_seconds must be 0â€“3600')
+      .max(3600, 'min_entry_seconds must be 0â€“3600')
   })
   .refine((d) => d.start_time < d.end_time, {
     message: 'start_time must be before end_time',
@@ -548,11 +548,114 @@ export interface RefreshTokenRecord {
   created_at: Date
 }
 
-export const NOTIFICATION_LINKS = ['leave', 'holidays', 'notifications'] as const
+export const NOTIFICATION_LINKS = ['leave', 'holidays', 'notifications', 'announcements'] as const
 export const NotificationLinkSchema = z.enum(NOTIFICATION_LINKS)
 export type NotificationLink = z.infer<typeof NotificationLinkSchema>
 
 export const NOTIFICATION_AUDIENCES = ['all', 'my_team', 'users'] as const
+export const ANNOUNCEMENT_CATEGORIES = [
+  'general',
+  'policy',
+  'event',
+  'hr',
+  'achievement',
+  'maintenance'
+] as const
+export const AnnouncementCategorySchema = z.enum(ANNOUNCEMENT_CATEGORIES)
+export type AnnouncementCategory = z.infer<typeof AnnouncementCategorySchema>
+
+export const ANNOUNCEMENT_AUDIENCE_TYPES = ['everyone', 'my_team', 'selected'] as const
+export const AnnouncementAudienceTypeSchema = z.enum(ANNOUNCEMENT_AUDIENCE_TYPES)
+export type AnnouncementAudienceType = z.infer<typeof AnnouncementAudienceTypeSchema>
+
+export const CreateAnnouncementSchema = z
+  .object({
+    title: z.string().trim().min(1, 'Title is required').max(150, 'Title max 150 characters'),
+    body: z.string().trim().min(1, 'Body is required').max(5000, 'Body max 5000 characters'),
+    category: AnnouncementCategorySchema,
+    is_pinned: z.boolean().optional().default(false),
+    is_important: z.boolean().optional().default(false),
+    audience_type: AnnouncementAudienceTypeSchema,
+    selected_user_ids: z
+      .array(z.string().uuid('Invalid user ID'))
+      .max(500, 'Max 500 selected users')
+      .optional(),
+    publish_at: z.string().datetime({ offset: true }).nullable().optional()
+  })
+  .superRefine((val, ctx) => {
+    if (val.audience_type === 'selected') {
+      if (!val.selected_user_ids || val.selected_user_ids.length === 0) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: 'selected_user_ids is required when audience_type is selected',
+          path: ['selected_user_ids']
+        })
+      }
+    }
+  })
+
+export const UpdateAnnouncementSchema = z
+  .object({
+    title: z.string().trim().min(1, 'Title is required').max(150, 'Title max 150 characters').optional(),
+    body: z.string().trim().min(1, 'Body is required').max(5000, 'Body max 5000 characters').optional(),
+    category: AnnouncementCategorySchema.optional(),
+    is_pinned: z.boolean().optional(),
+    is_important: z.boolean().optional(),
+    audience_type: AnnouncementAudienceTypeSchema.optional(),
+    selected_user_ids: z
+      .array(z.string().uuid('Invalid user ID'))
+      .max(500, 'Max 500 selected users')
+      .optional(),
+    publish_at: z.string().datetime({ offset: true }).nullable().optional()
+  })
+  .superRefine((val, ctx) => {
+    if (val.audience_type === 'selected') {
+      if (!val.selected_user_ids || val.selected_user_ids.length === 0) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: 'selected_user_ids is required when audience_type is selected',
+          path: ['selected_user_ids']
+        })
+      }
+    }
+  })
+
+export const PreviewAnnouncementSchema = z
+  .object({
+    audience_type: AnnouncementAudienceTypeSchema,
+    selected_user_ids: z
+      .array(z.string().uuid('Invalid user ID'))
+      .max(500, 'Max 500 selected users')
+      .optional()
+  })
+  .superRefine((val, ctx) => {
+    if (val.audience_type === 'selected') {
+      if (!val.selected_user_ids || val.selected_user_ids.length === 0) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: 'selected_user_ids is required when audience_type is selected',
+          path: ['selected_user_ids']
+        })
+      }
+    }
+  })
+
+export const AnnouncementListQuerySchema = z.object({
+  page: z.coerce.number().int().min(1).default(1),
+  pageSize: z.coerce.number().int().min(1).max(50).default(20),
+  category: AnnouncementCategorySchema.optional(),
+  unreadOnly: z
+    .enum(['true', 'false'])
+    .optional()
+    .transform((v) => v === 'true')
+})
+
+export const AnnouncementManageQuerySchema = z.object({
+  page: z.coerce.number().int().min(1).default(1),
+  pageSize: z.coerce.number().int().min(1).max(50).default(20),
+  scope: z.enum(['mine', 'all']).optional()
+})
+
 export const NotificationAudienceSchema = z.enum(['all', 'my_team', 'users'])
 export type NotificationAudience = z.infer<typeof NotificationAudienceSchema>
 

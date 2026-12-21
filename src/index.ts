@@ -7,6 +7,7 @@ import { createApp } from './app.js'
 import { initDb } from './db.js'
 import { getTrustProxySetting, validateAuthConfig } from './config.js'
 import { cleanupOldNotifications } from './services/notificationService.js'
+import { startAnnouncementScheduler } from './services/announcementService.js'
 import { validateScreenshotStorageConfig } from './services/screenshotStorage.js'
 import { initSocketServer } from './socket.js'
 import { logError, logInfo } from './utils/logger.js'
@@ -41,9 +42,19 @@ async function startServer(): Promise<void> {
   }, 24 * 60 * 60 * 1000)
   cleanupTimer.unref?.()
 
+  let stopAnnouncementScheduler: (() => void) | null = null
   httpServer.listen(PORT, () => {
     logInfo('server', `Time Tracker sync server listening on http://localhost:${PORT}`)
+    stopAnnouncementScheduler = startAnnouncementScheduler(60_000)
   })
+
+  for (const sig of ['SIGINT', 'SIGTERM'] as const) {
+    process.on(sig, () => {
+      stopAnnouncementScheduler?.()
+      clearInterval(cleanupTimer)
+      httpServer.close(() => process.exit(0))
+    })
+  }
 }
 
 startServer().catch((err) => {
