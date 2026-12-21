@@ -818,6 +818,83 @@ export const MIGRATIONS: Migration[] = [
         END IF;
       END $$;
     `
+  },
+  {
+    version: 22,
+    name: 'slim_announcements_and_attachments',
+    // Existing scheduled-but-unpublished rows (publish_at > now()) are kept intact so they become
+    // immediately visible to everyone once publish_at and audience columns are dropped.
+    sql: `
+      DROP INDEX IF EXISTS idx_announcements_due_important;
+      DROP INDEX IF EXISTS idx_announcements_publish_at;
+      DROP INDEX IF EXISTS idx_announcement_audience_users_user_id;
+      DROP TABLE IF EXISTS announcement_audience_users;
+
+      ALTER TABLE IF EXISTS announcements
+        DROP COLUMN IF EXISTS category,
+        DROP COLUMN IF EXISTS is_pinned,
+        DROP COLUMN IF EXISTS is_important,
+        DROP COLUMN IF EXISTS audience_type,
+        DROP COLUMN IF EXISTS publish_at,
+        DROP COLUMN IF EXISTS notified_at;
+
+      CREATE INDEX IF NOT EXISTS idx_announcements_created_at
+        ON announcements(created_at DESC, id DESC);
+
+      CREATE TABLE IF NOT EXISTS announcement_attachments (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        announcement_id UUID NOT NULL REFERENCES announcements(id) ON DELETE CASCADE,
+        file_name TEXT NOT NULL,
+        content_type TEXT NOT NULL,
+        size_bytes INTEGER NOT NULL CHECK (size_bytes > 0 AND size_bytes <= 5242880),
+        storage_path TEXT NOT NULL UNIQUE,
+        position SMALLINT NOT NULL DEFAULT 0,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_announcement_attachments_announcement_id
+        ON announcement_attachments(announcement_id, position);
+
+      ALTER TABLE announcement_attachments ENABLE ROW LEVEL SECURITY;
+
+      DO $$ BEGIN
+        IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon') THEN
+          REVOKE ALL ON TABLE announcement_attachments FROM anon;
+        END IF;
+        IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticated') THEN
+          REVOKE ALL ON TABLE announcement_attachments FROM authenticated;
+        END IF;
+      END $$;
+    `
+  },
+  {
+    version: 23,
+    name: 'announcement_audience',
+    sql: `
+      ALTER TABLE IF EXISTS announcements
+        ADD COLUMN IF NOT EXISTS audience_type TEXT NOT NULL DEFAULT 'all'
+        CHECK (audience_type IN ('all', 'my_team', 'users'));
+
+      CREATE TABLE IF NOT EXISTS announcement_audience_users (
+        announcement_id UUID NOT NULL REFERENCES announcements(id) ON DELETE CASCADE,
+        user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        PRIMARY KEY (announcement_id, user_id)
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_announcement_audience_users_user_id
+        ON announcement_audience_users(user_id);
+
+      ALTER TABLE announcement_audience_users ENABLE ROW LEVEL SECURITY;
+
+      DO $$ BEGIN
+        IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon') THEN
+          REVOKE ALL ON TABLE announcement_audience_users FROM anon;
+        END IF;
+        IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticated') THEN
+          REVOKE ALL ON TABLE announcement_audience_users FROM authenticated;
+        END IF;
+      END $$;
+    `
   }
 ]
 

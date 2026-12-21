@@ -1,15 +1,22 @@
 // server/src/routes/announcementRoutes.ts
-// Company Announcements reader and management endpoints.
+// Slimmed Company Announcements reader and management endpoints (with multer memory attachments).
 
-import { Request, Response, Router } from 'express'
+import { NextFunction, Request, Response, Router } from 'express'
 import rateLimit, { ipKeyGenerator } from 'express-rate-limit'
+import multer from 'multer'
 import { z } from 'zod'
+import {
+  getAnnouncementAttachmentMaxBytes,
+  getAnnouncementAttachmentMaxCount
+} from '../config.js'
 import { isUsingMemoryFallback } from '../db.js'
 import { AuthenticatedRequest, requireAuth, requireRole } from '../middleware/auth.js'
 import {
   AnnouncementServiceError,
+  type AttachmentUploadInput,
   createAnnouncement,
   deleteAnnouncement,
+  getAnnouncementAttachmentSignedUrl,
   getAnnouncementDashboard,
   getAnnouncementUnreadCount,
   getManagedAnnouncementById,
@@ -18,19 +25,18 @@ import {
   listVisibleAnnouncements,
   markAllAnnouncementsRead,
   markAnnouncementRead,
-  previewAnnouncementAudience,
   updateAnnouncement
 } from '../services/announcementService.js'
 import {
   AnnouncementListQuerySchema,
   AnnouncementManageQuerySchema,
   CreateAnnouncementSchema,
-  PreviewAnnouncementSchema,
   UpdateAnnouncementSchema
 } from '../types.js'
 
 export const announcementRouter = Router()
 const UuidSchema = z.string().uuid('Invalid announcement ID')
+const AttachmentUuidSchema = z.string().uuid('Invalid attachment ID')
 
 export const announcementMutateLimiter = rateLimit({
   windowMs: 60 * 60 * 1000, // 1 hour
@@ -43,6 +49,74 @@ export const announcementMutateLimiter = rateLimit({
   },
   message: { error: 'Announcement rate limit exceeded (max 30 per hour)' }
 })
+
+function uploadAttachmentsMiddleware(
+  req: Request,
+  res: Response,
+  next: NextFunction
+): void {
+  if (!req.is('multipart/form-data')) {
+    next()
+    return
+  }
+  const upload = multer({
+    storage: multer.memoryStorage(),
+    limits: {
+      fileSize: getAnnouncementAttachmentMaxBytes(),
+      files: getAnnouncementAttachmentMaxCount()
+    }
+  }).array('attachments', getAnnouncementAttachmentMaxCount())
+
+  upload(req, res, (err: unknown) => {
+    if (!err) {
+      next()
+      return
+    }
+    if (err instanceof multer.MulterError) {
+      if (err.code === 'LIMIT_FILE_SIZE') {
+        res.status(400).json({ error: 'Attachment exceeds maximum size of 5 MB' })
+        return
+      }
+      if (err.code === 'LIMIT_FILE_COUNT' || err.code === 'LIMIT_UNEXPECTED_FILE') {
+        res.status(400).json({ error: 'Maximum 3 attachments allowed per announcement' })
+        return
+      }
+      res.status(400).json({ error: err.message })
+      return
+    }
+    res.status(400).json({ error: 'Invalid file upload payload' })
+  })
+}
+
+function normalizeMultipartBody(body: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = { ...body }
+  for (const key of ['keep_attachment_ids', 'selected_user_ids'] as const) {
+    if (typeof out[key] === 'string') {
+      const raw = (out[key] as string).trim()
+      if (raw.startsWith('[')) {
+        try {
+          out[key] = JSON.parse(raw) as unknown
+        } catch {
+          // leave as-is so Zod rejects cleanly
+        }
+      } else if (raw === '') {
+        out[key] = []
+      } else {
+        out[key] = [raw]
+      }
+    }
+  }
+  return out
+}
+
+function extractUploadedFiles(req: Request): AttachmentUploadInput[] {
+  const files = (req as Request & { files?: Express.Multer.File[] }).files
+  if (!Array.isArray(files)) return []
+  return files.map((f) => ({
+    buffer: f.buffer,
+    originalname: f.originalname
+  }))
+}
 
 function guardPostgres(res: Response): boolean {
   if (isUsingMemoryFallback()) {
@@ -81,7 +155,6 @@ announcementRouter.get(
           viewerId: req.user!.id,
           page: parsed.data.page,
           pageSize: parsed.data.pageSize,
-          category: parsed.data.category,
           unreadOnly: parsed.data.unreadOnly
         })
       )
@@ -184,39 +257,15 @@ announcementRouter.get(
 )
 
 announcementRouter.post(
-  '/announcements/preview',
-  requireAuth,
-  requireRole('super_admin', 'admin'),
-  async (req: AuthenticatedRequest, res: Response) => {
-    if (!guardPostgres(res)) return
-    const parsed = PreviewAnnouncementSchema.safeParse(req.body ?? {})
-    if (!parsed.success) {
-      res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid preview payload' })
-      return
-    }
-    try {
-      res.json(
-        await previewAnnouncementAudience({
-          actorId: req.user!.id,
-          actorRole: req.user!.role,
-          audienceType: parsed.data.audience_type,
-          selectedUserIds: parsed.data.selected_user_ids
-        })
-      )
-    } catch (err) {
-      handleAnnouncementError(res, 'POST /announcements/preview', err)
-    }
-  }
-)
-
-announcementRouter.post(
   '/announcements',
   requireAuth,
   requireRole('super_admin', 'admin'),
   announcementMutateLimiter,
+  uploadAttachmentsMiddleware,
   async (req: AuthenticatedRequest, res: Response) => {
     if (!guardPostgres(res)) return
-    const parsed = CreateAnnouncementSchema.safeParse(req.body ?? {})
+    const rawBody = normalizeMultipartBody((req.body ?? {}) as Record<string, unknown>)
+    const parsed = CreateAnnouncementSchema.safeParse(rawBody)
     if (!parsed.success) {
       res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid announcement payload' })
       return
@@ -227,12 +276,9 @@ announcementRouter.post(
         actorRole: req.user!.role,
         title: parsed.data.title,
         body: parsed.data.body,
-        category: parsed.data.category,
-        is_pinned: parsed.data.is_pinned,
-        is_important: parsed.data.is_important,
         audience_type: parsed.data.audience_type,
         selected_user_ids: parsed.data.selected_user_ids,
-        publish_at: parsed.data.publish_at
+        files: extractUploadedFiles(req)
       })
       res.status(201).json(result)
     } catch (err) {
@@ -242,6 +288,31 @@ announcementRouter.post(
 )
 
 // Parameterized routes AFTER static paths
+announcementRouter.get(
+  '/announcements/:id/attachments/:attachmentId/url',
+  requireAuth,
+  async (req: AuthenticatedRequest, res: Response) => {
+    if (!guardPostgres(res)) return
+    const idCheck = UuidSchema.safeParse(req.params.id)
+    const attCheck = AttachmentUuidSchema.safeParse(req.params.attachmentId)
+    if (!idCheck.success || !attCheck.success) {
+      res.status(400).json({ error: 'Invalid announcement or attachment ID' })
+      return
+    }
+    try {
+      res.json(
+        await getAnnouncementAttachmentSignedUrl({
+          viewerId: req.user!.id,
+          announcementId: idCheck.data,
+          attachmentId: attCheck.data
+        })
+      )
+    } catch (err) {
+      handleAnnouncementError(res, 'GET /announcements/:id/attachments/:attachmentId/url', err)
+    }
+  }
+)
+
 announcementRouter.get(
   '/announcements/:id',
   requireAuth,
@@ -254,7 +325,10 @@ announcementRouter.get(
     }
     try {
       res.json({
-        announcement: await getVisibleAnnouncementById(req.user!.id, idCheck.data)
+        announcement: await getVisibleAnnouncementById({
+          viewerId: req.user!.id,
+          announcementId: idCheck.data
+        })
       })
     } catch (err) {
       handleAnnouncementError(res, 'GET /announcements/:id', err)
@@ -273,7 +347,12 @@ announcementRouter.post(
       return
     }
     try {
-      res.json(await markAnnouncementRead(req.user!.id, idCheck.data))
+      res.json(
+        await markAnnouncementRead({
+          viewerId: req.user!.id,
+          announcementId: idCheck.data
+        })
+      )
     } catch (err) {
       handleAnnouncementError(res, 'POST /announcements/:id/read', err)
     }
@@ -285,6 +364,7 @@ announcementRouter.patch(
   requireAuth,
   requireRole('super_admin', 'admin'),
   announcementMutateLimiter,
+  uploadAttachmentsMiddleware,
   async (req: AuthenticatedRequest, res: Response) => {
     if (!guardPostgres(res)) return
     const idCheck = UuidSchema.safeParse(req.params.id)
@@ -292,20 +372,23 @@ announcementRouter.patch(
       res.status(400).json({ error: 'Invalid announcement ID' })
       return
     }
-    const parsed = UpdateAnnouncementSchema.safeParse(req.body ?? {})
+    const rawBody = normalizeMultipartBody((req.body ?? {}) as Record<string, unknown>)
+    const parsed = UpdateAnnouncementSchema.safeParse(rawBody)
     if (!parsed.success) {
-      res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid update payload' })
+      res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid announcement update' })
       return
     }
     try {
-      res.json(
-        await updateAnnouncement({
-          actorId: req.user!.id,
-          actorRole: req.user!.role,
-          announcementId: idCheck.data,
-          ...parsed.data
-        })
-      )
+      const result = await updateAnnouncement({
+        announcementId: idCheck.data,
+        actorId: req.user!.id,
+        actorRole: req.user!.role,
+        title: parsed.data.title,
+        body: parsed.data.body,
+        keep_attachment_ids: parsed.data.keep_attachment_ids,
+        files: extractUploadedFiles(req)
+      })
+      res.json(result)
     } catch (err) {
       handleAnnouncementError(res, 'PATCH /announcements/:id', err)
     }
@@ -316,6 +399,7 @@ announcementRouter.delete(
   '/announcements/:id',
   requireAuth,
   requireRole('super_admin', 'admin'),
+  announcementMutateLimiter,
   async (req: AuthenticatedRequest, res: Response) => {
     if (!guardPostgres(res)) return
     const idCheck = UuidSchema.safeParse(req.params.id)
@@ -326,9 +410,9 @@ announcementRouter.delete(
     try {
       res.json(
         await deleteAnnouncement({
+          announcementId: idCheck.data,
           actorId: req.user!.id,
-          actorRole: req.user!.role,
-          announcementId: idCheck.data
+          actorRole: req.user!.role
         })
       )
     } catch (err) {

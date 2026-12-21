@@ -111,6 +111,22 @@ export function getScreenshotMaxPerUser(): number {
   return parsePositiveIntEnv('SCREENSHOT_MAX_PER_USER', 10)
 }
 
+export function getAnnouncementBucket(): string {
+  return (process.env.ANNOUNCEMENT_BUCKET || '').trim()
+}
+
+export function getAnnouncementAttachmentMaxBytes(): number {
+  return parsePositiveIntEnv('ANNOUNCEMENT_MAX_ATTACHMENT_BYTES', 5 * 1024 * 1024)
+}
+
+export function getAnnouncementAttachmentMaxCount(): number {
+  return parsePositiveIntEnv('ANNOUNCEMENT_MAX_ATTACHMENTS', 3)
+}
+
+export function getAnnouncementSignedUrlTtlSeconds(): number {
+  return parsePositiveIntEnv('ANNOUNCEMENT_SIGNED_URL_TTL_SECONDS', 120)
+}
+
 export function isSuperAdminEnabled(): boolean {
   return process.env.ENABLE_SUPER_ADMIN === 'true'
 }

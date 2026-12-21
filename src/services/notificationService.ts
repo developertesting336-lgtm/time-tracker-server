@@ -286,7 +286,7 @@ export async function markAllNotificationsRead(
   return { updated_count: res.rows.length, unread_count: 0 }
 }
 
-async function resolveSendRecipients(
+export async function resolveSendRecipients(
   client: pg.PoolClient,
   input: {
     senderId: string

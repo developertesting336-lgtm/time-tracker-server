@@ -7,7 +7,7 @@ import { createApp } from './app.js'
 import { getPool, initDb } from './db.js'
 import { getTrustProxySetting, validateAuthConfig } from './config.js'
 import { cleanupOldNotifications } from './services/notificationService.js'
-import { startAnnouncementScheduler } from './services/announcementService.js'
+import { validateAnnouncementStorageConfig } from './services/announcementStorage.js'
 import { validateScreenshotStorageConfig } from './services/screenshotStorage.js'
 import { closeSocketServer, initSocketServer } from './socket.js'
 import { logError, logInfo } from './utils/logger.js'
@@ -30,6 +30,7 @@ async function startServer(): Promise<void> {
   const trustProxy = getTrustProxySetting()
   logInfo('server', `Configured Express trust proxy = ${String(trustProxy)}`)
   validateScreenshotStorageConfig()
+  validateAnnouncementStorageConfig()
   await initDb()
 
   const app = createApp()
@@ -42,10 +43,8 @@ async function startServer(): Promise<void> {
   }, 24 * 60 * 60 * 1000)
   cleanupTimer.unref?.()
 
-  let stopAnnouncementScheduler: (() => void) | null = null
   httpServer.listen(PORT, () => {
     logInfo('server', `Time Tracker sync server listening on http://localhost:${PORT}`)
-    stopAnnouncementScheduler = startAnnouncementScheduler(60_000)
   })
 
   let shuttingDown = false
@@ -53,7 +52,6 @@ async function startServer(): Promise<void> {
     process.on(sig, () => {
       if (shuttingDown) return
       shuttingDown = true
-      stopAnnouncementScheduler?.()
       clearInterval(cleanupTimer)
       void (async () => {
         await closeSocketServer().catch(() => {})

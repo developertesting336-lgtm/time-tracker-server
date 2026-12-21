@@ -553,18 +553,7 @@ export const NotificationLinkSchema = z.enum(NOTIFICATION_LINKS)
 export type NotificationLink = z.infer<typeof NotificationLinkSchema>
 
 export const NOTIFICATION_AUDIENCES = ['all', 'my_team', 'users'] as const
-export const ANNOUNCEMENT_CATEGORIES = [
-  'general',
-  'policy',
-  'event',
-  'hr',
-  'achievement',
-  'maintenance'
-] as const
-export const AnnouncementCategorySchema = z.enum(ANNOUNCEMENT_CATEGORIES)
-export type AnnouncementCategory = z.infer<typeof AnnouncementCategorySchema>
-
-export const ANNOUNCEMENT_AUDIENCE_TYPES = ['everyone', 'my_team', 'selected'] as const
+export const ANNOUNCEMENT_AUDIENCE_TYPES = ['all', 'my_team', 'users'] as const
 export const AnnouncementAudienceTypeSchema = z.enum(ANNOUNCEMENT_AUDIENCE_TYPES)
 export type AnnouncementAudienceType = z.infer<typeof AnnouncementAudienceTypeSchema>
 
@@ -572,22 +561,19 @@ export const CreateAnnouncementSchema = z
   .object({
     title: z.string().trim().min(1, 'Title is required').max(150, 'Title max 150 characters'),
     body: z.string().trim().min(1, 'Body is required').max(5000, 'Body max 5000 characters'),
-    category: AnnouncementCategorySchema,
-    is_pinned: z.boolean().optional().default(false),
-    is_important: z.boolean().optional().default(false),
-    audience_type: AnnouncementAudienceTypeSchema,
+    audience_type: AnnouncementAudienceTypeSchema.default('all'),
     selected_user_ids: z
       .array(z.string().uuid('Invalid user ID'))
       .max(500, 'Max 500 selected users')
-      .optional(),
-    publish_at: z.string().datetime({ offset: true }).nullable().optional()
+      .optional()
   })
+  .strict()
   .superRefine((val, ctx) => {
-    if (val.audience_type === 'selected') {
+    if (val.audience_type === 'users') {
       if (!val.selected_user_ids || val.selected_user_ids.length === 0) {
         ctx.addIssue({
           code: z.ZodIssueCode.custom,
-          message: 'selected_user_ids is required when audience_type is selected',
+          message: 'selected_user_ids is required when audience_type is users',
           path: ['selected_user_ids']
         })
       }
@@ -598,52 +584,16 @@ export const UpdateAnnouncementSchema = z
   .object({
     title: z.string().trim().min(1, 'Title is required').max(150, 'Title max 150 characters').optional(),
     body: z.string().trim().min(1, 'Body is required').max(5000, 'Body max 5000 characters').optional(),
-    category: AnnouncementCategorySchema.optional(),
-    is_pinned: z.boolean().optional(),
-    is_important: z.boolean().optional(),
-    audience_type: AnnouncementAudienceTypeSchema.optional(),
-    selected_user_ids: z
-      .array(z.string().uuid('Invalid user ID'))
-      .max(500, 'Max 500 selected users')
-      .optional(),
-    publish_at: z.string().datetime({ offset: true }).nullable().optional()
-  })
-  .superRefine((val, ctx) => {
-    if (val.audience_type === 'selected') {
-      if (!val.selected_user_ids || val.selected_user_ids.length === 0) {
-        ctx.addIssue({
-          code: z.ZodIssueCode.custom,
-          message: 'selected_user_ids is required when audience_type is selected',
-          path: ['selected_user_ids']
-        })
-      }
-    }
-  })
-
-export const PreviewAnnouncementSchema = z
-  .object({
-    audience_type: AnnouncementAudienceTypeSchema,
-    selected_user_ids: z
-      .array(z.string().uuid('Invalid user ID'))
-      .max(500, 'Max 500 selected users')
+    keep_attachment_ids: z
+      .array(z.string().uuid('Invalid attachment ID'))
+      .max(3, 'Max 3 attachments')
       .optional()
   })
-  .superRefine((val, ctx) => {
-    if (val.audience_type === 'selected') {
-      if (!val.selected_user_ids || val.selected_user_ids.length === 0) {
-        ctx.addIssue({
-          code: z.ZodIssueCode.custom,
-          message: 'selected_user_ids is required when audience_type is selected',
-          path: ['selected_user_ids']
-        })
-      }
-    }
-  })
+  .strict()
 
 export const AnnouncementListQuerySchema = z.object({
   page: z.coerce.number().int().min(1).default(1),
   pageSize: z.coerce.number().int().min(1).max(50).default(20),
-  category: AnnouncementCategorySchema.optional(),
   unreadOnly: z
     .enum(['true', 'false'])
     .optional()

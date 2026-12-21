@@ -1,19 +1,30 @@
 // server/src/services/announcementService.ts
-// Company Announcements: visibility predicate, CRUD, read tracking, important notifications, and due scheduler.
+// Slimmed Company Announcements: title, message, up to 3 file attachments, immediate org-wide visibility,
+// unread tracking, and immediate notification to all active users except creator.
 
+import crypto from 'node:crypto'
 import type pg from 'pg'
+import {
+  getAnnouncementAttachmentMaxCount,
+  getAnnouncementSignedUrlTtlSeconds
+} from '../config.js'
 import { getPool } from '../db.js'
-import type {
-  AnnouncementAudienceType,
-  AnnouncementCategory,
-  UserRole
-} from '../types.js'
-import { logError, logInfo } from '../utils/logger.js'
+import type { AnnouncementAudienceType, UserRole } from '../types.js'
+import { logError } from '../utils/logger.js'
+import {
+  AnnouncementAttachmentError,
+  type ValidatedAttachmentFile,
+  buildAnnouncementStoragePath,
+  getAnnouncementStorage,
+  validateAnnouncementAttachment
+} from './announcementStorage.js'
 import { recordAuditLog } from './auditService.js'
 import {
+  NotificationServiceError,
   type NotificationRow,
   createNotifications,
-  emitAfterCommit
+  emitAfterCommit,
+  resolveSendRecipients
 } from './notificationService.js'
 
 export class AnnouncementServiceError extends Error {
@@ -25,57 +36,46 @@ export class AnnouncementServiceError extends Error {
   }
 }
 
-export const ANNOUNCEMENT_CATEGORY_LABELS: Record<AnnouncementCategory, string> = {
-  general: 'General',
-  policy: 'Policy',
-  event: 'Event',
-  hr: 'HR',
-  achievement: 'Achievement',
-  maintenance: 'Maintenance'
+export interface AttachmentUploadInput {
+  buffer: Buffer
+  originalname: string
 }
 
-const AUDIENCE_LABELS: Record<AnnouncementAudienceType, string> = {
-  everyone: 'Everyone',
-  my_team: 'My team',
-  selected: 'Selected users'
+export interface AnnouncementAttachmentItem {
+  id: string
+  file_name: string
+  content_type: string
+  size_bytes: number
+  position: number
+  created_at: string
 }
 
 export interface VisibleAnnouncementListItem {
   id: string
   title: string
   body: string
-  category: AnnouncementCategory
-  is_pinned: boolean
-  is_important: boolean
-  audience_type: AnnouncementAudienceType
-  publish_at: string
   created_by: string | null
   creator_name: string
+  created_at: string
+  updated_at: string
   is_read: boolean
+  attachments: AnnouncementAttachmentItem[]
 }
 
 export interface DashboardAnnouncementItem {
   id: string
   title: string
-  category: AnnouncementCategory
-  is_pinned: boolean
-  is_important: boolean
-  publish_at: string
+  created_at: string
   is_read: boolean
 }
 
 export interface ManageAnnouncementItem {
   id: string
   title: string
-  category: AnnouncementCategory
-  is_pinned: boolean
-  is_important: boolean
   audience_type: AnnouncementAudienceType
   audience_label: string
-  audience_size: number
   read_count: number
-  status: 'scheduled' | 'published'
-  publish_at: string
+  attachment_count: number
   created_by: string | null
   creator_name: string
   creator_role: UserRole | null
@@ -83,9 +83,15 @@ export interface ManageAnnouncementItem {
   updated_at: string
 }
 
+const AUDIENCE_LABELS: Record<AnnouncementAudienceType, string> = {
+  all: 'Everyone',
+  my_team: 'My team',
+  users: 'Selected users'
+}
+
 export interface ManageAnnouncementDetail extends ManageAnnouncementItem {
   body: string
-  selected_user_ids: string[]
+  attachments: AnnouncementAttachmentItem[]
 }
 
 function requirePgPool(): pg.Pool {
@@ -97,22 +103,22 @@ function requirePgPool(): pg.Pool {
 }
 
 /**
- * Single shared SQL visibility predicate for readers (any active user in audience where publish_at <= now()).
- * Used by list, detail, unread count, mark read, mark all read, and dashboard so they cannot drift.
+ * Visibility predicate: active user sees 'all', creator's active team sees 'my_team',
+ * and listed active users see 'users'. Shared across list, detail, unread-count, dashboard,
+ * mark-read, read-all, and attachment signed URLs.
  */
 export function buildAnnouncementVisibilitySql(
-  announcementAlias: string,
-  viewerParamRef: string
+  viewerParamRef: string,
+  announcementAlias = 'a'
 ): string {
   return `(
-    ${announcementAlias}.publish_at <= now()
-    AND EXISTS (
+    EXISTS (
       SELECT 1 FROM users vr
       WHERE vr.id = ${viewerParamRef}::uuid
         AND vr.is_active = true
     )
     AND (
-      ${announcementAlias}.audience_type = 'everyone'
+      ${announcementAlias}.audience_type = 'all'
       OR (
         ${announcementAlias}.audience_type = 'my_team'
         AND EXISTS (
@@ -123,7 +129,7 @@ export function buildAnnouncementVisibilitySql(
         )
       )
       OR (
-        ${announcementAlias}.audience_type = 'selected'
+        ${announcementAlias}.audience_type = 'users'
         AND EXISTS (
           SELECT 1 FROM announcement_audience_users aau
           WHERE aau.announcement_id = ${announcementAlias}.id
@@ -134,156 +140,96 @@ export function buildAnnouncementVisibilitySql(
   )`
 }
 
-function assertAudienceAllowedForRole(
-  actorRole: UserRole,
-  audienceType: AnnouncementAudienceType
-): void {
-  if (actorRole === 'super_admin' && audienceType === 'my_team') {
-    throw new AnnouncementServiceError(400, 'super_admin cannot use my_team audience')
-  }
-}
+async function loadAttachmentsMap(
+  queryable: pg.Pool | pg.PoolClient,
+  announcementIds: string[]
+): Promise<Map<string, AnnouncementAttachmentItem[]>> {
+  const map = new Map<string, AnnouncementAttachmentItem[]>()
+  if (announcementIds.length === 0) return map
 
-async function validateSelectedUsersActive(
-  client: pg.PoolClient,
-  selectedUserIds: string[]
-): Promise<string[]> {
-  const uniqueIds = Array.from(new Set(selectedUserIds))
-  if (uniqueIds.length === 0) {
-    throw new AnnouncementServiceError(400, 'At least one active user must be selected')
-  }
-  const res = await client.query<{ id: string }>(
-    `SELECT id FROM users WHERE id = ANY($1::uuid[]) AND is_active = true`,
-    [uniqueIds]
+  const res = await queryable.query<
+    AnnouncementAttachmentItem & { announcement_id: string }
+  >(
+    `SELECT id, announcement_id, file_name, content_type, size_bytes, position,
+            created_at::text AS created_at
+     FROM announcement_attachments
+     WHERE announcement_id = ANY($1::uuid[])
+     ORDER BY position ASC, created_at ASC, id ASC`,
+    [announcementIds]
   )
-  if (res.rows.length !== uniqueIds.length) {
-    throw new AnnouncementServiceError(400, 'One or more selected users are invalid or inactive')
+  for (const row of res.rows) {
+    const list = map.get(row.announcement_id) ?? []
+    list.push({
+      id: row.id,
+      file_name: row.file_name,
+      content_type: row.content_type,
+      size_bytes: Number(row.size_bytes),
+      position: Number(row.position),
+      created_at: row.created_at
+    })
+    map.set(row.announcement_id, list)
   }
-  return uniqueIds
+  return map
 }
 
-async function resolveNotificationRecipientsForAnnouncement(
-  client: pg.PoolClient,
-  params: {
-    announcementId: string
-    audienceType: AnnouncementAudienceType
-    createdBy: string | null
+function validateNewFiles(files: AttachmentUploadInput[] | undefined): ValidatedAttachmentFile[] {
+  const list = files ?? []
+  const maxCount = getAnnouncementAttachmentMaxCount()
+  if (list.length > maxCount) {
+    throw new AnnouncementServiceError(400, `Maximum ${maxCount} attachments allowed per announcement`)
   }
-): Promise<string[]> {
-  const excludeId = params.createdBy
-  if (params.audienceType === 'everyone') {
-    const res = excludeId
-      ? await client.query<{ id: string }>(
-          `SELECT id FROM users WHERE is_active = true AND id <> $1::uuid`,
-          [excludeId]
-        )
-      : await client.query<{ id: string }>(`SELECT id FROM users WHERE is_active = true`)
-    return res.rows.map((r) => r.id)
-  }
-
-  if (params.audienceType === 'my_team') {
-    if (!params.createdBy) return []
-    const res = await client.query<{ id: string }>(
-      `SELECT id
-       FROM users
-       WHERE is_active = true
-         AND admin_id = $1::uuid
-         AND id <> $1::uuid`,
-      [params.createdBy]
-    )
-    return res.rows.map((r) => r.id)
-  }
-
-  // selected
-  const res = excludeId
-    ? await client.query<{ id: string }>(
-        `SELECT u.id
-         FROM announcement_audience_users aau
-         INNER JOIN users u ON u.id = aau.user_id
-         WHERE aau.announcement_id = $1::uuid
-           AND u.is_active = true
-           AND u.id <> $2::uuid`,
-        [params.announcementId, excludeId]
-      )
-    : await client.query<{ id: string }>(
-        `SELECT u.id
-         FROM announcement_audience_users aau
-         INNER JOIN users u ON u.id = aau.user_id
-         WHERE aau.announcement_id = $1::uuid
-           AND u.is_active = true`,
-        [params.announcementId]
-      )
-  return res.rows.map((r) => r.id)
-}
-
-function truncateNotificationTitle(title: string): string {
-  const trimmed = title.trim()
-  return trimmed.length > 100 ? trimmed.slice(0, 100) : trimmed
-}
-
-async function insertAnnouncementNotificationsInTx(
-  client: pg.PoolClient,
-  ann: {
-    id: string
-    title: string
-    category: AnnouncementCategory
-    audience_type: AnnouncementAudienceType
-    created_by: string | null
-  }
-): Promise<NotificationRow[]> {
-  const recipientIds = await resolveNotificationRecipientsForAnnouncement(client, {
-    announcementId: ann.id,
-    audienceType: ann.audience_type,
-    createdBy: ann.created_by
-  })
-  if (recipientIds.length === 0) return []
-
-  return createNotifications(client, recipientIds, {
-    type: 'announcement_published',
-    title: truncateNotificationTitle(ann.title),
-    message: ANNOUNCEMENT_CATEGORY_LABELS[ann.category],
-    link: 'announcements',
-    sender: null
-  })
-}
-
-export async function previewAnnouncementAudience(input: {
-  actorId: string
-  actorRole: UserRole
-  audienceType: AnnouncementAudienceType
-  selectedUserIds?: string[]
-}): Promise<{ audience_size: number }> {
-  const pool = requirePgPool()
-  assertAudienceAllowedForRole(input.actorRole, input.audienceType)
-
-  if (input.audienceType === 'everyone') {
-    const res = await pool.query<{ cnt: string }>(
-      `SELECT COUNT(*)::text AS cnt FROM users WHERE is_active = true`
-    )
-    return { audience_size: Number(res.rows[0]?.cnt ?? 0) }
-  }
-
-  if (input.audienceType === 'my_team') {
-    const res = await pool.query<{ cnt: string }>(
-      `SELECT COUNT(*)::text AS cnt FROM users WHERE is_active = true AND admin_id = $1::uuid`,
-      [input.actorId]
-    )
-    return { audience_size: Number(res.rows[0]?.cnt ?? 0) }
-  }
-
-  const client = await pool.connect()
   try {
-    const uniqueIds = await validateSelectedUsersActive(client, input.selectedUserIds ?? [])
-    return { audience_size: uniqueIds.length }
-  } finally {
-    client.release()
+    return list.map((f) => validateAnnouncementAttachment(f.buffer, f.originalname))
+  } catch (err) {
+    if (err instanceof AnnouncementAttachmentError) {
+      throw new AnnouncementServiceError(err.status, err.message)
+    }
+    throw err
   }
+}
+
+async function uploadValidatedFiles(
+  announcementId: string,
+  files: ValidatedAttachmentFile[]
+): Promise<Array<{ id: string; storagePath: string; file: ValidatedAttachmentFile }>> {
+  const storage = getAnnouncementStorage()
+  const uploaded: Array<{ id: string; storagePath: string; file: ValidatedAttachmentFile }> = []
+  try {
+    for (const file of files) {
+      const attachmentId = crypto.randomUUID()
+      const storagePath = buildAnnouncementStoragePath(announcementId, attachmentId, file.ext)
+      await storage.upload(storagePath, file.buffer, file.contentType)
+      uploaded.push({ id: attachmentId, storagePath, file })
+    }
+    return uploaded
+  } catch (err) {
+    await Promise.all(
+      uploaded.map((item) =>
+        storage.delete(item.storagePath).catch((delErr) => {
+          logError('announcements', 'Failed to roll back uploaded attachment', delErr)
+        })
+      )
+    )
+    throw err
+  }
+}
+
+async function deleteStoragePathsBestEffort(paths: string[]): Promise<void> {
+  if (paths.length === 0) return
+  const storage = getAnnouncementStorage()
+  await Promise.all(
+    paths.map((p) =>
+      storage.delete(p).catch((err) => {
+        logError('announcements', 'Failed to delete attachment from storage', err)
+      })
+    )
+  )
 }
 
 export async function listVisibleAnnouncements(input: {
   viewerId: string
   page: number
   pageSize: number
-  category?: AnnouncementCategory
   unreadOnly?: boolean
 }): Promise<{
   items: VisibleAnnouncementListItem[]
@@ -292,71 +238,53 @@ export async function listVisibleAnnouncements(input: {
   pageSize: number
 }> {
   const pool = requirePgPool()
-  const params: unknown[] = [input.viewerId]
-  const conditions: string[] = [buildAnnouncementVisibilitySql('a', '$1')]
-
-  if (input.category) {
-    params.push(input.category)
-    conditions.push(`a.category = $${params.length}`)
-  }
-  if (input.unreadOnly) {
-    conditions.push(`ar.read_at IS NULL`)
-  }
-  const whereSql = conditions.join(' AND ')
-
-  const countRes = await pool.query<{ cnt: string }>(
-    `SELECT COUNT(*)::text AS cnt
-     FROM announcements a
-     LEFT JOIN announcement_reads ar
-       ON ar.announcement_id = a.id AND ar.user_id = $1::uuid
-     WHERE ${whereSql}`,
-    params
-  )
-  const total = Number(countRes.rows[0]?.cnt ?? 0)
-
   const offset = (input.page - 1) * input.pageSize
-  const listParams = [...params, input.pageSize, offset]
-  const res = await pool.query<{
-    id: string
-    title: string
-    body: string
-    category: AnnouncementCategory
-    is_pinned: boolean
-    is_important: boolean
-    audience_type: AnnouncementAudienceType
-    publish_at: Date | string
-    created_by: string | null
-    creator_name: string | null
-    is_read: boolean
-  }>(
+  const vis = buildAnnouncementVisibilitySql('$1')
+
+  const whereUnread = input.unreadOnly
+    ? 'AND NOT EXISTS (SELECT 1 FROM announcement_reads r WHERE r.announcement_id = a.id AND r.user_id = $1::uuid)'
+    : ''
+
+  const countRes = await pool.query<{ total: number }>(
+    `SELECT COUNT(*)::int AS total
+     FROM announcements a
+     WHERE ${vis}
+       ${whereUnread}`,
+    [input.viewerId]
+  )
+  const total = Number(countRes.rows[0]?.total ?? 0)
+
+  const res = await pool.query<Omit<VisibleAnnouncementListItem, 'attachments'>>(
     `SELECT
-       a.id, a.title, a.body, a.category, a.is_pinned, a.is_important,
-       a.audience_type, a.publish_at, a.created_by,
-       COALESCE(u.name, 'Unknown') AS creator_name,
-       (ar.read_at IS NOT NULL) AS is_read
+       a.id,
+       a.title,
+       a.body,
+       a.created_by,
+       COALESCE(u.name, 'System') AS creator_name,
+       a.created_at::text AS created_at,
+       a.updated_at::text AS updated_at,
+       EXISTS (
+         SELECT 1 FROM announcement_reads r
+         WHERE r.announcement_id = a.id AND r.user_id = $1::uuid
+       ) AS is_read
      FROM announcements a
      LEFT JOIN users u ON u.id = a.created_by
-     LEFT JOIN announcement_reads ar
-       ON ar.announcement_id = a.id AND ar.user_id = $1::uuid
-     WHERE ${whereSql}
-     ORDER BY a.is_pinned DESC, a.publish_at DESC, a.id DESC
-     LIMIT $${listParams.length - 1} OFFSET $${listParams.length}`,
-    listParams
+     WHERE ${vis}
+       ${whereUnread}
+     ORDER BY a.created_at DESC, a.id DESC
+     LIMIT $2 OFFSET $3`,
+    [input.viewerId, input.pageSize, offset]
+  )
+
+  const attachmentsMap = await loadAttachmentsMap(
+    pool,
+    res.rows.map((r) => r.id)
   )
 
   return {
-    items: res.rows.map((r) => ({
-      id: r.id,
-      title: r.title,
-      body: r.body,
-      category: r.category,
-      is_pinned: Boolean(r.is_pinned),
-      is_important: Boolean(r.is_important),
-      audience_type: r.audience_type,
-      publish_at: new Date(r.publish_at).toISOString(),
-      created_by: r.created_by,
-      creator_name: r.creator_name ?? 'Unknown',
-      is_read: Boolean(r.is_read)
+    items: res.rows.map((row) => ({
+      ...row,
+      attachments: attachmentsMap.get(row.id) ?? []
     })),
     total,
     page: input.page,
@@ -364,177 +292,121 @@ export async function listVisibleAnnouncements(input: {
   }
 }
 
-export async function getAnnouncementUnreadCount(viewerId: string): Promise<{ unread_count: number }> {
+export async function getAnnouncementUnreadCount(
+  viewerId: string
+): Promise<{ unread_count: number }> {
   const pool = requirePgPool()
-  const res = await pool.query<{ cnt: string }>(
-    `SELECT COUNT(*)::text AS cnt
+  const vis = buildAnnouncementVisibilitySql('$1')
+  const res = await pool.query<{ unread_count: number }>(
+    `SELECT COUNT(*)::int AS unread_count
      FROM announcements a
-     LEFT JOIN announcement_reads ar
-       ON ar.announcement_id = a.id AND ar.user_id = $1::uuid
-     WHERE ${buildAnnouncementVisibilitySql('a', '$1')}
-       AND ar.read_at IS NULL`,
+     WHERE ${vis}
+       AND NOT EXISTS (
+         SELECT 1 FROM announcement_reads r
+         WHERE r.announcement_id = a.id AND r.user_id = $1::uuid
+       )`,
     [viewerId]
   )
-  return { unread_count: Number(res.rows[0]?.cnt ?? 0) }
+  return { unread_count: Number(res.rows[0]?.unread_count ?? 0) }
 }
 
-export async function getAnnouncementDashboard(viewerId: string): Promise<{
-  pinned: DashboardAnnouncementItem[]
-  unread: DashboardAnnouncementItem[]
-}> {
+export async function getAnnouncementDashboard(
+  viewerId: string
+): Promise<{ items: DashboardAnnouncementItem[] }> {
   const pool = requirePgPool()
-  const vis = buildAnnouncementVisibilitySql('a', '$1')
-
-  const pinnedRes = await pool.query<{
-    id: string
-    title: string
-    category: AnnouncementCategory
-    is_pinned: boolean
-    is_important: boolean
-    publish_at: Date | string
-    is_read: boolean
-  }>(
+  const vis = buildAnnouncementVisibilitySql('$1')
+  const res = await pool.query<DashboardAnnouncementItem>(
     `SELECT
-       a.id, a.title, a.category, a.is_pinned, a.is_important, a.publish_at,
-       (ar.read_at IS NOT NULL) AS is_read
+       a.id,
+       a.title,
+       a.created_at::text AS created_at,
+       EXISTS (
+         SELECT 1 FROM announcement_reads r
+         WHERE r.announcement_id = a.id AND r.user_id = $1::uuid
+       ) AS is_read
      FROM announcements a
-     LEFT JOIN announcement_reads ar
-       ON ar.announcement_id = a.id AND ar.user_id = $1::uuid
-     WHERE ${vis} AND a.is_pinned = true
-     ORDER BY a.publish_at DESC, a.id DESC
-     LIMIT 3`,
+     WHERE ${vis}
+     ORDER BY a.created_at DESC, a.id DESC
+     LIMIT 5`,
     [viewerId]
   )
-
-  const unreadRes = await pool.query<{
-    id: string
-    title: string
-    category: AnnouncementCategory
-    is_pinned: boolean
-    is_important: boolean
-    publish_at: Date | string
-    is_read: boolean
-  }>(
-    `SELECT
-       a.id, a.title, a.category, a.is_pinned, a.is_important, a.publish_at,
-       false AS is_read
-     FROM announcements a
-     LEFT JOIN announcement_reads ar
-       ON ar.announcement_id = a.id AND ar.user_id = $1::uuid
-     WHERE ${vis} AND ar.read_at IS NULL
-     ORDER BY a.is_pinned DESC, a.publish_at DESC, a.id DESC
-     LIMIT 3`,
-    [viewerId]
-  )
-
-  const mapItem = (r: {
-    id: string
-    title: string
-    category: AnnouncementCategory
-    is_pinned: boolean
-    is_important: boolean
-    publish_at: Date | string
-    is_read: boolean
-  }): DashboardAnnouncementItem => ({
-    id: r.id,
-    title: r.title,
-    category: r.category,
-    is_pinned: Boolean(r.is_pinned),
-    is_important: Boolean(r.is_important),
-    publish_at: new Date(r.publish_at).toISOString(),
-    is_read: Boolean(r.is_read)
-  })
-
-  return {
-    pinned: pinnedRes.rows.map(mapItem),
-    unread: unreadRes.rows.map(mapItem)
-  }
+  return { items: res.rows }
 }
 
-export async function getVisibleAnnouncementById(
-  viewerId: string,
+export async function getVisibleAnnouncementById(input: {
+  viewerId: string
   announcementId: string
-): Promise<VisibleAnnouncementListItem> {
+}): Promise<VisibleAnnouncementListItem> {
   const pool = requirePgPool()
-  const res = await pool.query<{
-    id: string
-    title: string
-    body: string
-    category: AnnouncementCategory
-    is_pinned: boolean
-    is_important: boolean
-    audience_type: AnnouncementAudienceType
-    publish_at: Date | string
-    created_by: string | null
-    creator_name: string | null
-    is_read: boolean
-  }>(
+  const vis = buildAnnouncementVisibilitySql('$1')
+  const res = await pool.query<Omit<VisibleAnnouncementListItem, 'attachments'>>(
     `SELECT
-       a.id, a.title, a.body, a.category, a.is_pinned, a.is_important,
-       a.audience_type, a.publish_at, a.created_by,
-       COALESCE(u.name, 'Unknown') AS creator_name,
-       (ar.read_at IS NOT NULL) AS is_read
+       a.id,
+       a.title,
+       a.body,
+       a.created_by,
+       COALESCE(u.name, 'System') AS creator_name,
+       a.created_at::text AS created_at,
+       a.updated_at::text AS updated_at,
+       EXISTS (
+         SELECT 1 FROM announcement_reads r
+         WHERE r.announcement_id = a.id AND r.user_id = $1::uuid
+       ) AS is_read
      FROM announcements a
      LEFT JOIN users u ON u.id = a.created_by
-     LEFT JOIN announcement_reads ar
-       ON ar.announcement_id = a.id AND ar.user_id = $1::uuid
      WHERE a.id = $2::uuid
-       AND ${buildAnnouncementVisibilitySql('a', '$1')}`,
-    [viewerId, announcementId]
+       AND ${vis}`,
+    [input.viewerId, input.announcementId]
   )
   if (res.rows.length === 0) {
     throw new AnnouncementServiceError(404, 'Announcement not found')
   }
-  const r = res.rows[0]
+  const attachmentsMap = await loadAttachmentsMap(pool, [input.announcementId])
   return {
-    id: r.id,
-    title: r.title,
-    body: r.body,
-    category: r.category,
-    is_pinned: Boolean(r.is_pinned),
-    is_important: Boolean(r.is_important),
-    audience_type: r.audience_type,
-    publish_at: new Date(r.publish_at).toISOString(),
-    created_by: r.created_by,
-    creator_name: r.creator_name ?? 'Unknown',
-    is_read: Boolean(r.is_read)
+    ...res.rows[0],
+    attachments: attachmentsMap.get(input.announcementId) ?? []
   }
 }
 
-export async function markAnnouncementRead(
-  viewerId: string,
+export async function markAnnouncementRead(input: {
+  viewerId: string
   announcementId: string
-): Promise<{ read: true }> {
+}): Promise<{ read: true }> {
   const pool = requirePgPool()
-  const visRes = await pool.query<{ id: string }>(
-    `SELECT a.id
-     FROM announcements a
-     WHERE a.id = $2::uuid
-       AND ${buildAnnouncementVisibilitySql('a', '$1')}`,
-    [viewerId, announcementId]
-  )
-  if (visRes.rows.length === 0) {
-    throw new AnnouncementServiceError(404, 'Announcement not found')
-  }
-  await pool.query(
-    `INSERT INTO announcement_reads (announcement_id, user_id)
-     VALUES ($1::uuid, $2::uuid)
-     ON CONFLICT (announcement_id, user_id) DO NOTHING`,
-    [announcementId, viewerId]
-  )
-  return { read: true }
-}
-
-export async function markAllAnnouncementsRead(viewerId: string): Promise<{ marked_count: number }> {
-  const pool = requirePgPool()
-  const res = await pool.query<{ announcement_id: string }>(
+  const vis = buildAnnouncementVisibilitySql('$1')
+  const res = await pool.query(
     `INSERT INTO announcement_reads (announcement_id, user_id)
      SELECT a.id, $1::uuid
      FROM announcements a
-     LEFT JOIN announcement_reads ar
-       ON ar.announcement_id = a.id AND ar.user_id = $1::uuid
-     WHERE ${buildAnnouncementVisibilitySql('a', '$1')}
-       AND ar.read_at IS NULL
+     WHERE a.id = $2::uuid
+       AND ${vis}
+     ON CONFLICT (announcement_id, user_id) DO NOTHING
+     RETURNING announcement_id`,
+    [input.viewerId, input.announcementId]
+  )
+  if (res.rows.length === 0) {
+    // Either already read or not visible/existing
+    const existsRes = await pool.query(
+      `SELECT 1 FROM announcements a WHERE a.id = $2::uuid AND ${vis}`,
+      [input.viewerId, input.announcementId]
+    )
+    if (existsRes.rows.length === 0) {
+      throw new AnnouncementServiceError(404, 'Announcement not found')
+    }
+  }
+  return { read: true }
+}
+
+export async function markAllAnnouncementsRead(
+  viewerId: string
+): Promise<{ marked_count: number }> {
+  const pool = requirePgPool()
+  const vis = buildAnnouncementVisibilitySql('$1')
+  const res = await pool.query(
+    `INSERT INTO announcement_reads (announcement_id, user_id)
+     SELECT a.id, $1::uuid
+     FROM announcements a
+     WHERE ${vis}
      ON CONFLICT (announcement_id, user_id) DO NOTHING
      RETURNING announcement_id`,
     [viewerId]
@@ -554,110 +426,52 @@ export async function listManagedAnnouncements(input: {
   page: number
   pageSize: number
 }> {
-  const pool = requirePgPool()
-  const effectiveScope =
-    input.actorRole === 'super_admin' ? (input.scope ?? 'all') : 'mine'
-
-  const params: unknown[] = []
-  const conditions: string[] = []
-  if (effectiveScope === 'mine') {
-    params.push(input.actorId)
-    conditions.push(`a.created_by = $${params.length}::uuid`)
+  if (input.actorRole !== 'admin' && input.actorRole !== 'super_admin') {
+    throw new AnnouncementServiceError(403, 'Forbidden')
   }
-  const whereSql = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : ''
-
-  const countRes = await pool.query<{ cnt: string }>(
-    `SELECT COUNT(*)::text AS cnt FROM announcements a ${whereSql}`,
-    params
-  )
-  const total = Number(countRes.rows[0]?.cnt ?? 0)
-
+  const pool = requirePgPool()
   const offset = (input.page - 1) * input.pageSize
-  const listParams = [...params, input.pageSize, offset]
+  const effectiveMine = input.actorRole === 'admin' || input.scope === 'mine'
+  const whereClause = effectiveMine ? 'WHERE a.created_by = $1::uuid' : ''
+  const countParams: unknown[] = effectiveMine ? [input.actorId] : []
 
-  const res = await pool.query<{
-    id: string
-    title: string
-    category: AnnouncementCategory
-    is_pinned: boolean
-    is_important: boolean
-    audience_type: AnnouncementAudienceType
-    publish_at: Date | string
-    is_published: boolean
-    created_by: string | null
-    creator_name: string | null
-    creator_role: UserRole | null
-    created_at: Date | string
-    updated_at: Date | string
-    audience_size: string
-    read_count: string
-  }>(
+  const countRes = await pool.query<{ total: number }>(
+    `SELECT COUNT(*)::int AS total FROM announcements a ${whereClause}`,
+    countParams
+  )
+  const total = Number(countRes.rows[0]?.total ?? 0)
+
+  const listParams: unknown[] = effectiveMine
+    ? [input.actorId, input.pageSize, offset]
+    : [input.pageSize, offset]
+  const limitOffsetSql = effectiveMine ? 'LIMIT $2 OFFSET $3' : 'LIMIT $1 OFFSET $2'
+
+  const res = await pool.query<Omit<ManageAnnouncementItem, 'audience_label'>>(
     `SELECT
-       a.id, a.title, a.category, a.is_pinned, a.is_important, a.audience_type,
-       a.publish_at, (a.publish_at <= now()) AS is_published,
+       a.id,
+       a.title,
+       a.audience_type,
+       (SELECT COUNT(*)::int FROM announcement_reads r WHERE r.announcement_id = a.id) AS read_count,
+       (SELECT COUNT(*)::int FROM announcement_attachments att WHERE att.announcement_id = a.id) AS attachment_count,
        a.created_by,
-       COALESCE(cu.name, 'Unknown') AS creator_name,
-       cu.role AS creator_role,
-       a.created_at, a.updated_at,
-       (
-         CASE
-           WHEN a.audience_type = 'everyone' THEN (
-             SELECT COUNT(*) FROM users u WHERE u.is_active = true
-           )
-           WHEN a.audience_type = 'my_team' THEN (
-             SELECT COUNT(*) FROM users u WHERE u.is_active = true AND u.admin_id = a.created_by
-           )
-           ELSE (
-             SELECT COUNT(*)
-             FROM announcement_audience_users aau
-             INNER JOIN users u ON u.id = aau.user_id
-             WHERE aau.announcement_id = a.id AND u.is_active = true
-           )
-         END
-       )::text AS audience_size,
-       (
-         SELECT COUNT(*)
-         FROM announcement_reads ar
-         INNER JOIN users u ON u.id = ar.user_id AND u.is_active = true
-         WHERE ar.announcement_id = a.id
-           AND (
-             a.audience_type = 'everyone'
-             OR (a.audience_type = 'my_team' AND u.admin_id = a.created_by)
-             OR (
-               a.audience_type = 'selected'
-               AND EXISTS (
-                 SELECT 1 FROM announcement_audience_users aau
-                 WHERE aau.announcement_id = a.id AND aau.user_id = u.id
-               )
-             )
-           )
-       )::text AS read_count
+       COALESCE(u.name, 'System') AS creator_name,
+       u.role AS creator_role,
+       a.created_at::text AS created_at,
+       a.updated_at::text AS updated_at
      FROM announcements a
-     LEFT JOIN users cu ON cu.id = a.created_by
-     ${whereSql}
-     ORDER BY a.is_pinned DESC, a.publish_at DESC, a.id DESC
-     LIMIT $${listParams.length - 1} OFFSET $${listParams.length}`,
+     LEFT JOIN users u ON u.id = a.created_by
+     ${whereClause}
+     ORDER BY a.created_at DESC, a.id DESC
+     ${limitOffsetSql}`,
     listParams
   )
 
   return {
     items: res.rows.map((r) => ({
-      id: r.id,
-      title: r.title,
-      category: r.category,
-      is_pinned: Boolean(r.is_pinned),
-      is_important: Boolean(r.is_important),
-      audience_type: r.audience_type,
-      audience_label: AUDIENCE_LABELS[r.audience_type],
-      audience_size: Number(r.audience_size ?? 0),
+      ...r,
+      audience_label: AUDIENCE_LABELS[r.audience_type] ?? r.audience_type,
       read_count: Number(r.read_count ?? 0),
-      status: r.is_published ? 'published' : 'scheduled',
-      publish_at: new Date(r.publish_at).toISOString(),
-      created_by: r.created_by,
-      creator_name: r.creator_name ?? 'Unknown',
-      creator_role: r.creator_role ?? null,
-      created_at: new Date(r.created_at).toISOString(),
-      updated_at: new Date(r.updated_at).toISOString()
+      attachment_count: Number(r.attachment_count ?? 0)
     })),
     total,
     page: input.page,
@@ -670,95 +484,42 @@ export async function getManagedAnnouncementById(input: {
   actorRole: UserRole
   announcementId: string
 }): Promise<ManageAnnouncementDetail> {
+  if (input.actorRole !== 'admin' && input.actorRole !== 'super_admin') {
+    throw new AnnouncementServiceError(403, 'Forbidden')
+  }
   const pool = requirePgPool()
-  const res = await pool.query<{
-    id: string
-    title: string
-    body: string
-    category: AnnouncementCategory
-    is_pinned: boolean
-    is_important: boolean
-    audience_type: AnnouncementAudienceType
-    publish_at: Date | string
-    is_published: boolean
-    created_by: string | null
-    creator_name: string | null
-    creator_role: UserRole | null
-    created_at: Date | string
-    updated_at: Date | string
-    audience_size: string
-    read_count: string
-  }>(
+  const res = await pool.query<Omit<ManageAnnouncementDetail, 'attachments' | 'audience_label'>>(
     `SELECT
-       a.id, a.title, a.body, a.category, a.is_pinned, a.is_important, a.audience_type,
-       a.publish_at, (a.publish_at <= now()) AS is_published,
+       a.id,
+       a.title,
+       a.body,
+       a.audience_type,
+       (SELECT COUNT(*)::int FROM announcement_reads r WHERE r.announcement_id = a.id) AS read_count,
+       (SELECT COUNT(*)::int FROM announcement_attachments att WHERE att.announcement_id = a.id) AS attachment_count,
        a.created_by,
-       COALESCE(cu.name, 'Unknown') AS creator_name,
-       cu.role AS creator_role,
-       a.created_at, a.updated_at,
-       (
-         CASE
-           WHEN a.audience_type = 'everyone' THEN (
-             SELECT COUNT(*) FROM users u WHERE u.is_active = true
-           )
-           WHEN a.audience_type = 'my_team' THEN (
-             SELECT COUNT(*) FROM users u WHERE u.is_active = true AND u.admin_id = a.created_by
-           )
-           ELSE (
-             SELECT COUNT(*)
-             FROM announcement_audience_users aau
-             INNER JOIN users u ON u.id = aau.user_id
-             WHERE aau.announcement_id = a.id AND u.is_active = true
-           )
-         END
-       )::text AS audience_size,
-       (
-         SELECT COUNT(*)
-         FROM announcement_reads ar
-         INNER JOIN users u ON u.id = ar.user_id AND u.is_active = true
-         WHERE ar.announcement_id = a.id
-       )::text AS read_count
+       COALESCE(u.name, 'System') AS creator_name,
+       u.role AS creator_role,
+       a.created_at::text AS created_at,
+       a.updated_at::text AS updated_at
      FROM announcements a
-     LEFT JOIN users cu ON cu.id = a.created_by
+     LEFT JOIN users u ON u.id = a.created_by
      WHERE a.id = $1::uuid`,
     [input.announcementId]
   )
   if (res.rows.length === 0) {
     throw new AnnouncementServiceError(404, 'Announcement not found')
   }
-  const r = res.rows[0]
-  if (input.actorRole !== 'super_admin' && r.created_by !== input.actorId) {
-    throw new AnnouncementServiceError(403, 'Forbidden: you can only manage your own announcements')
+  const row = res.rows[0]
+  if (input.actorRole === 'admin' && row.created_by !== input.actorId) {
+    throw new AnnouncementServiceError(403, 'Forbidden')
   }
-
-  let selectedUserIds: string[] = []
-  if (r.audience_type === 'selected') {
-    const selRes = await pool.query<{ user_id: string }>(
-      `SELECT user_id FROM announcement_audience_users WHERE announcement_id = $1::uuid`,
-      [r.id]
-    )
-    selectedUserIds = selRes.rows.map((x) => x.user_id)
-  }
-
+  const attachmentsMap = await loadAttachmentsMap(pool, [input.announcementId])
   return {
-    id: r.id,
-    title: r.title,
-    body: r.body,
-    category: r.category,
-    is_pinned: Boolean(r.is_pinned),
-    is_important: Boolean(r.is_important),
-    audience_type: r.audience_type,
-    audience_label: AUDIENCE_LABELS[r.audience_type],
-    audience_size: Number(r.audience_size ?? 0),
-    read_count: Number(r.read_count ?? 0),
-    status: r.is_published ? 'published' : 'scheduled',
-    publish_at: new Date(r.publish_at).toISOString(),
-    created_by: r.created_by,
-    creator_name: r.creator_name ?? 'Unknown',
-    creator_role: r.creator_role ?? null,
-    created_at: new Date(r.created_at).toISOString(),
-    updated_at: new Date(r.updated_at).toISOString(),
-    selected_user_ids: selectedUserIds
+    ...row,
+    audience_label: AUDIENCE_LABELS[row.audience_type] ?? row.audience_type,
+    read_count: Number(row.read_count ?? 0),
+    attachment_count: Number(row.attachment_count ?? 0),
+    attachments: attachmentsMap.get(input.announcementId) ?? []
   }
 }
 
@@ -767,110 +528,117 @@ export async function createAnnouncement(input: {
   actorRole: UserRole
   title: string
   body: string
-  category: AnnouncementCategory
-  is_pinned: boolean
-  is_important: boolean
-  audience_type: AnnouncementAudienceType
+  audience_type?: AnnouncementAudienceType
   selected_user_ids?: string[]
-  publish_at?: string | null
+  files?: AttachmentUploadInput[]
 }): Promise<{ announcement: ManageAnnouncementDetail }> {
-  const pool = requirePgPool()
-  assertAudienceAllowedForRole(input.actorRole, input.audience_type)
+  if (input.actorRole !== 'admin' && input.actorRole !== 'super_admin') {
+    throw new AnnouncementServiceError(403, 'Forbidden')
+  }
+  const audienceType: AnnouncementAudienceType = input.audience_type ?? 'all'
+  if (audienceType === 'my_team' && input.actorRole !== 'admin') {
+    throw new AnnouncementServiceError(400, 'my_team audience is only available for admins')
+  }
+  if (
+    audienceType === 'users' &&
+    (!input.selected_user_ids || input.selected_user_ids.length === 0)
+  ) {
+    throw new AnnouncementServiceError(400, 'selected_user_ids is required when audience_type is users')
+  }
 
+  const cleanTitle = input.title.trim().slice(0, 150)
+  const cleanBody = input.body.trim().slice(0, 5000)
+  if (!cleanTitle || !cleanBody) {
+    throw new AnnouncementServiceError(400, 'Title and body are required')
+  }
+
+  const validatedFiles = validateNewFiles(input.files)
+  const announcementId = crypto.randomUUID()
+  const uploaded = await uploadValidatedFiles(announcementId, validatedFiles)
+
+  const pool = requirePgPool()
   const client = await pool.connect()
-  let createdId = ''
-  let notificationsToEmit: NotificationRow[] = []
+  let createdNotifications: NotificationRow[] = []
 
   try {
     await client.query('BEGIN')
 
-    let uniqueSelectedIds: string[] = []
-    if (input.audience_type === 'selected') {
-      uniqueSelectedIds = await validateSelectedUsersActive(client, input.selected_user_ids ?? [])
+    let resolved: { recipientIds: string[]; excludedCount: number }
+    try {
+      resolved = await resolveSendRecipients(client, {
+        senderId: input.actorId,
+        senderRole: input.actorRole,
+        audience: audienceType,
+        userIds: input.selected_user_ids
+      })
+    } catch (err) {
+      if (err instanceof NotificationServiceError) {
+        throw new AnnouncementServiceError(err.status, err.message)
+      }
+      throw err
     }
 
-    if (input.publish_at) {
-      const clockRes = await client.query<{ too_old: boolean; too_far: boolean }>(
-        `SELECT
-           ($1::timestamptz < now() - interval '1 minute') AS too_old,
-           ($1::timestamptz > now() + interval '366 days') AS too_far`,
-        [input.publish_at]
-      )
-      if (clockRes.rows[0]?.too_old) {
-        throw new AnnouncementServiceError(400, 'publish_at cannot be in the past')
-      }
-      if (clockRes.rows[0]?.too_far) {
-        throw new AnnouncementServiceError(400, 'publish_at cannot be more than 1 year in the future')
-      }
+    if (audienceType === 'users' && resolved.recipientIds.length === 0) {
+      throw new AnnouncementServiceError(400, 'Select at least one active recipient')
     }
 
-    const insRes = await client.query<{
-      id: string
-      title: string
-      category: AnnouncementCategory
-      is_important: boolean
-      audience_type: AnnouncementAudienceType
-      created_by: string | null
-      is_due: boolean
-    }>(
-      `INSERT INTO announcements (
-         title, body, category, is_pinned, is_important, audience_type, publish_at, created_by, updated_by
-       ) VALUES (
-         $1, $2, $3, $4, $5, $6, COALESCE($7::timestamptz, now()), $8::uuid, $8::uuid
-       )
-       RETURNING id, title, category, is_important, audience_type, created_by, (publish_at <= now()) AS is_due`,
-      [
-        input.title,
-        input.body,
-        input.category,
-        input.is_pinned,
-        input.is_important,
-        input.audience_type,
-        input.publish_at ?? null,
-        input.actorId
-      ]
+    await client.query(
+      `INSERT INTO announcements (id, title, body, audience_type, created_by, updated_by)
+       VALUES ($1::uuid, $2, $3, $4, $5::uuid, $5::uuid)`,
+      [announcementId, cleanTitle, cleanBody, audienceType, input.actorId]
     )
-    const row = insRes.rows[0]
-    createdId = row.id
 
-    if (input.audience_type === 'selected' && uniqueSelectedIds.length > 0) {
+    if (audienceType === 'users') {
       await client.query(
         `INSERT INTO announcement_audience_users (announcement_id, user_id)
-         SELECT $1::uuid, x FROM unnest($2::uuid[]) AS x`,
-        [createdId, uniqueSelectedIds]
+         SELECT $1::uuid, uid
+         FROM UNNEST($2::uuid[]) AS uid
+         ON CONFLICT (announcement_id, user_id) DO NOTHING`,
+        [announcementId, resolved.recipientIds]
       )
     }
 
-    if (row.is_important && row.is_due) {
-      const claimRes = await client.query<{ id: string }>(
-        `UPDATE announcements
-         SET notified_at = now()
-         WHERE id = $1::uuid AND notified_at IS NULL
-         RETURNING id`,
-        [createdId]
+    for (let idx = 0; idx < uploaded.length; idx++) {
+      const item = uploaded[idx]
+      await client.query(
+        `INSERT INTO announcement_attachments (
+           id, announcement_id, file_name, content_type, size_bytes, storage_path, position
+         ) VALUES ($1::uuid, $2::uuid, $3, $4, $5, $6, $7)`,
+        [
+          item.id,
+          announcementId,
+          item.file.fileName,
+          item.file.contentType,
+          item.file.sizeBytes,
+          item.storagePath,
+          idx
+        ]
       )
-      if (claimRes.rows.length > 0) {
-        notificationsToEmit = await insertAnnouncementNotificationsInTx(client, {
-          id: row.id,
-          title: row.title,
-          category: row.category,
-          audience_type: row.audience_type,
-          created_by: row.created_by
-        })
-      }
     }
+
+    // Notify only resolved audience (which already excludes creator)
+    const actorRes = await client.query<{ name: string }>(
+      `SELECT name FROM users WHERE id = $1::uuid`,
+      [input.actorId]
+    )
+    const actorName = actorRes.rows[0]?.name ?? 'Admin'
+    createdNotifications = await createNotifications(client, resolved.recipientIds, {
+      type: 'announcement',
+      title: 'New announcement',
+      message: cleanTitle,
+      link: 'announcements',
+      sender: { id: input.actorId, name: actorName }
+    })
 
     await recordAuditLog({
       actorId: input.actorId,
       action: 'announcement.create',
       targetType: 'announcement',
-      targetId: createdId,
+      targetId: announcementId,
       metadata: {
-        category: input.category,
-        audience_type: input.audience_type,
         actor_role: input.actorRole,
-        is_pinned: input.is_pinned,
-        is_important: input.is_important
+        audience_type: audienceType,
+        attachment_count: uploaded.length
       },
       client
     })
@@ -878,161 +646,144 @@ export async function createAnnouncement(input: {
     await client.query('COMMIT')
   } catch (err) {
     await client.query('ROLLBACK').catch(() => {})
+    await deleteStoragePathsBestEffort(uploaded.map((u) => u.storagePath))
     throw err
   } finally {
     client.release()
   }
 
-  await emitAfterCommit(notificationsToEmit)
+  await emitAfterCommit(createdNotifications)
   return {
     announcement: await getManagedAnnouncementById({
       actorId: input.actorId,
       actorRole: input.actorRole,
-      announcementId: createdId
+      announcementId
     })
   }
 }
 
 export async function updateAnnouncement(input: {
+  announcementId: string
   actorId: string
   actorRole: UserRole
-  announcementId: string
   title?: string
   body?: string
-  category?: AnnouncementCategory
-  is_pinned?: boolean
-  is_important?: boolean
-  audience_type?: AnnouncementAudienceType
-  selected_user_ids?: string[]
-  publish_at?: string | null
+  keep_attachment_ids?: string[]
+  files?: AttachmentUploadInput[]
 }): Promise<{ announcement: ManageAnnouncementDetail }> {
+  if (input.actorRole !== 'admin' && input.actorRole !== 'super_admin') {
+    throw new AnnouncementServiceError(403, 'Forbidden')
+  }
+
+  const validatedNewFiles = validateNewFiles(input.files)
   const pool = requirePgPool()
+  const preCheck = await pool.query<{ id: string; created_by: string | null }>(
+    `SELECT id, created_by FROM announcements WHERE id = $1::uuid`,
+    [input.announcementId]
+  )
+  if (preCheck.rows.length === 0) {
+    throw new AnnouncementServiceError(404, 'Announcement not found')
+  }
+  if (input.actorRole === 'admin' && preCheck.rows[0].created_by !== input.actorId) {
+    throw new AnnouncementServiceError(403, 'Forbidden')
+  }
+
+  const uploaded = await uploadValidatedFiles(input.announcementId, validatedNewFiles)
   const client = await pool.connect()
+  let pathsToDeleteAfterCommit: string[] = []
 
   try {
     await client.query('BEGIN')
 
-    const lockRes = await client.query<{
+    const existingRes = await client.query<{
       id: string
       title: string
       body: string
-      category: AnnouncementCategory
-      is_pinned: boolean
-      is_important: boolean
-      audience_type: AnnouncementAudienceType
-      publish_at: Date | string
-      is_published: boolean
       created_by: string | null
     }>(
-      `SELECT
-         id, title, body, category, is_pinned, is_important, audience_type,
-         publish_at, (publish_at <= now()) AS is_published, created_by
+      `SELECT id, title, body, created_by
        FROM announcements
        WHERE id = $1::uuid
        FOR UPDATE`,
       [input.announcementId]
     )
-    if (lockRes.rows.length === 0) {
+    if (existingRes.rows.length === 0) {
       throw new AnnouncementServiceError(404, 'Announcement not found')
     }
-    const existing = lockRes.rows[0]
-
-    if (input.actorRole !== 'super_admin' && existing.created_by !== input.actorId) {
-      throw new AnnouncementServiceError(403, 'Forbidden: you can only edit your own announcements')
+    const existing = existingRes.rows[0]
+    if (input.actorRole === 'admin' && existing.created_by !== input.actorId) {
+      throw new AnnouncementServiceError(403, 'Forbidden')
     }
 
-    const nextAudienceType = input.audience_type ?? existing.audience_type
-    if (input.audience_type !== undefined) {
-      assertAudienceAllowedForRole(input.actorRole, input.audience_type)
-    }
-
-    let uniqueSelectedIds: string[] | null = null
-    if (nextAudienceType === 'selected') {
-      if (input.selected_user_ids !== undefined) {
-        uniqueSelectedIds = await validateSelectedUsersActive(client, input.selected_user_ids)
-      } else if (existing.audience_type !== 'selected') {
-        throw new AnnouncementServiceError(400, 'selected_user_ids is required when audience_type is selected')
-      }
-    }
-
-    let nextPublishAtSqlParam: string | null | undefined = undefined
-    if (input.publish_at !== undefined) {
-      if (existing.is_published) {
-        if (input.publish_at === null) {
-          throw new AnnouncementServiceError(400, 'Cannot change publish_at after announcement is published')
-        }
-        const diffRes = await client.query<{ differs: boolean }>(
-          `SELECT ($1::timestamptz IS DISTINCT FROM $2::timestamptz) AS differs`,
-          [input.publish_at, existing.publish_at]
-        )
-        if (diffRes.rows[0]?.differs) {
-          throw new AnnouncementServiceError(400, 'Cannot change publish_at after announcement is published')
-        }
-      } else if (input.publish_at !== null) {
-        const clockRes = await client.query<{ too_old: boolean; too_far: boolean }>(
-          `SELECT
-             ($1::timestamptz < now() - interval '1 minute') AS too_old,
-             ($1::timestamptz > now() + interval '366 days') AS too_far`,
-          [input.publish_at]
-        )
-        if (clockRes.rows[0]?.too_old) {
-          throw new AnnouncementServiceError(400, 'publish_at cannot be in the past')
-        }
-        if (clockRes.rows[0]?.too_far) {
-          throw new AnnouncementServiceError(400, 'publish_at cannot be more than 1 year in the future')
-        }
-        nextPublishAtSqlParam = input.publish_at
-      } else {
-        // Switching scheduled -> publish now
-        nextPublishAtSqlParam = null
-      }
-    }
-
-    const nextCategory = input.category ?? existing.category
-    await client.query(
-      `UPDATE announcements
-       SET title = $2,
-           body = $3,
-           category = $4,
-           is_pinned = $5,
-           is_important = $6,
-           audience_type = $7,
-           publish_at = CASE
-             WHEN $8::boolean = false THEN publish_at
-             ELSE COALESCE($9::timestamptz, now())
-           END,
-           updated_by = $10::uuid,
-           updated_at = now()
-       WHERE id = $1::uuid`,
-      [
-        existing.id,
-        input.title ?? existing.title,
-        input.body ?? existing.body,
-        nextCategory,
-        input.is_pinned ?? existing.is_pinned,
-        input.is_important ?? existing.is_important,
-        nextAudienceType,
-        input.publish_at !== undefined && !existing.is_published,
-        nextPublishAtSqlParam ?? null,
-        input.actorId
-      ]
+    const existingAttRes = await client.query<{ id: string; storage_path: string }>(
+      `SELECT id, storage_path
+       FROM announcement_attachments
+       WHERE announcement_id = $1::uuid
+       ORDER BY position ASC, created_at ASC, id ASC
+       FOR UPDATE`,
+      [input.announcementId]
     )
 
-    if (nextAudienceType !== 'selected') {
-      await client.query(`DELETE FROM announcement_audience_users WHERE announcement_id = $1::uuid`, [
-        existing.id
-      ])
-    } else if (uniqueSelectedIds !== null) {
-      await client.query(`DELETE FROM announcement_audience_users WHERE announcement_id = $1::uuid`, [
-        existing.id
-      ])
-      if (uniqueSelectedIds.length > 0) {
-        await client.query(
-          `INSERT INTO announcement_audience_users (announcement_id, user_id)
-           SELECT $1::uuid, x FROM unnest($2::uuid[]) AS x`,
-          [existing.id, uniqueSelectedIds]
-        )
-      }
+    const keepSet =
+      input.keep_attachment_ids !== undefined
+        ? new Set(input.keep_attachment_ids)
+        : new Set(existingAttRes.rows.map((r) => r.id))
+
+    const keptRows = existingAttRes.rows.filter((r) => keepSet.has(r.id))
+    const removedRows = existingAttRes.rows.filter((r) => !keepSet.has(r.id))
+    const maxCount = getAnnouncementAttachmentMaxCount()
+    if (keptRows.length + uploaded.length > maxCount) {
+      throw new AnnouncementServiceError(
+        400,
+        `Maximum ${maxCount} attachments allowed per announcement`
+      )
+    }
+
+    const nextTitle = input.title !== undefined ? input.title.trim().slice(0, 150) : existing.title
+    const nextBody = input.body !== undefined ? input.body.trim().slice(0, 5000) : existing.body
+    if (!nextTitle || !nextBody) {
+      throw new AnnouncementServiceError(400, 'Title and body are required')
+    }
+
+    await client.query(
+      `UPDATE announcements
+       SET title = $2, body = $3, updated_by = $4::uuid, updated_at = now()
+       WHERE id = $1::uuid`,
+      [input.announcementId, nextTitle, nextBody, input.actorId]
+    )
+
+    if (removedRows.length > 0) {
+      await client.query(
+        `DELETE FROM announcement_attachments
+         WHERE announcement_id = $1::uuid AND id = ANY($2::uuid[])`,
+        [input.announcementId, removedRows.map((r) => r.id)]
+      )
+      pathsToDeleteAfterCommit = removedRows.map((r) => r.storage_path)
+    }
+
+    for (let idx = 0; idx < keptRows.length; idx++) {
+      await client.query(
+        `UPDATE announcement_attachments SET position = $2 WHERE id = $1::uuid`,
+        [keptRows[idx].id, idx]
+      )
+    }
+
+    for (let idx = 0; idx < uploaded.length; idx++) {
+      const item = uploaded[idx]
+      await client.query(
+        `INSERT INTO announcement_attachments (
+           id, announcement_id, file_name, content_type, size_bytes, storage_path, position
+         ) VALUES ($1::uuid, $2::uuid, $3, $4, $5, $6, $7)`,
+        [
+          item.id,
+          input.announcementId,
+          item.file.fileName,
+          item.file.contentType,
+          item.file.sizeBytes,
+          item.storagePath,
+          keptRows.length + idx
+        ]
+      )
     }
 
     await recordAuditLog({
@@ -1041,9 +792,8 @@ export async function updateAnnouncement(input: {
       targetType: 'announcement',
       targetId: existing.id,
       metadata: {
-        category: nextCategory,
-        audience_type: nextAudienceType,
-        actor_role: input.actorRole
+        actor_role: input.actorRole,
+        attachment_count: keptRows.length + uploaded.length
       },
       client
     })
@@ -1051,10 +801,13 @@ export async function updateAnnouncement(input: {
     await client.query('COMMIT')
   } catch (err) {
     await client.query('ROLLBACK').catch(() => {})
+    await deleteStoragePathsBestEffort(uploaded.map((u) => u.storagePath))
     throw err
   } finally {
     client.release()
   }
+
+  await deleteStoragePathsBestEffort(pathsToDeleteAfterCommit)
 
   return {
     announcement: await getManagedAnnouncementById({
@@ -1066,32 +819,38 @@ export async function updateAnnouncement(input: {
 }
 
 export async function deleteAnnouncement(input: {
+  announcementId: string
   actorId: string
   actorRole: UserRole
-  announcementId: string
 }): Promise<{ deleted: true }> {
+  if (input.actorRole !== 'admin' && input.actorRole !== 'super_admin') {
+    throw new AnnouncementServiceError(403, 'Forbidden')
+  }
   const pool = requirePgPool()
   const client = await pool.connect()
+  let storagePaths: string[] = []
 
   try {
     await client.query('BEGIN')
-    const lockRes = await client.query<{
-      id: string
-      created_by: string | null
-      category: AnnouncementCategory
-    }>(
-      `SELECT id, created_by, category FROM announcements WHERE id = $1::uuid FOR UPDATE`,
+    const existingRes = await client.query<{ id: string; created_by: string | null }>(
+      `SELECT id, created_by FROM announcements WHERE id = $1::uuid FOR UPDATE`,
       [input.announcementId]
     )
-    if (lockRes.rows.length === 0) {
+    if (existingRes.rows.length === 0) {
       throw new AnnouncementServiceError(404, 'Announcement not found')
     }
-    const existing = lockRes.rows[0]
-    if (input.actorRole !== 'super_admin' && existing.created_by !== input.actorId) {
-      throw new AnnouncementServiceError(403, 'Forbidden: you can only delete your own announcements')
+    const existing = existingRes.rows[0]
+    if (input.actorRole === 'admin' && existing.created_by !== input.actorId) {
+      throw new AnnouncementServiceError(403, 'Forbidden')
     }
 
-    await client.query(`DELETE FROM announcements WHERE id = $1::uuid`, [existing.id])
+    const attRes = await client.query<{ storage_path: string }>(
+      `SELECT storage_path FROM announcement_attachments WHERE announcement_id = $1::uuid`,
+      [input.announcementId]
+    )
+    storagePaths = attRes.rows.map((r) => r.storage_path)
+
+    await client.query(`DELETE FROM announcements WHERE id = $1::uuid`, [input.announcementId])
 
     await recordAuditLog({
       actorId: input.actorId,
@@ -1099,97 +858,63 @@ export async function deleteAnnouncement(input: {
       targetType: 'announcement',
       targetId: existing.id,
       metadata: {
-        category: existing.category,
-        actor_role: input.actorRole
+        actor_role: input.actorRole,
+        deleted_attachment_count: storagePaths.length
       },
       client
     })
 
     await client.query('COMMIT')
-    return { deleted: true }
   } catch (err) {
     await client.query('ROLLBACK').catch(() => {})
     throw err
   } finally {
     client.release()
   }
+
+  await deleteStoragePathsBestEffort(storagePaths)
+  return { deleted: true }
 }
 
-let isDeliveringDue = false
-
-export async function deliverDueAnnouncements(): Promise<{
-  delivered_announcements: number
-  notifications_created: number
+export async function getAnnouncementAttachmentSignedUrl(input: {
+  viewerId: string
+  announcementId: string
+  attachmentId: string
+}): Promise<{
+  url: string
+  expires_in_seconds: number
+  file_name: string
+  content_type: string
+  size_bytes: number
 }> {
-  const pool = getPool()
-  if (!pool || isDeliveringDue) {
-    return { delivered_announcements: 0, notifications_created: 0 }
+  const pool = requirePgPool()
+  const vis = buildAnnouncementVisibilitySql('$1')
+  const res = await pool.query<{
+    file_name: string
+    content_type: string
+    size_bytes: number
+    storage_path: string
+  }>(
+    `SELECT att.file_name, att.content_type, att.size_bytes, att.storage_path
+     FROM announcement_attachments att
+     JOIN announcements a ON a.id = att.announcement_id
+     WHERE att.id = $3::uuid
+       AND att.announcement_id = $2::uuid
+       AND ${vis}
+     LIMIT 1`,
+    [input.viewerId, input.announcementId, input.attachmentId]
+  )
+  if (res.rows.length === 0) {
+    throw new AnnouncementServiceError(404, 'Attachment not found')
   }
-  isDeliveringDue = true
-
-  const client = await pool.connect()
-  const allNotifications: NotificationRow[] = []
-  let deliveredCount = 0
-
-  try {
-    await client.query('BEGIN')
-    const dueRes = await client.query<{
-      id: string
-      title: string
-      category: AnnouncementCategory
-      audience_type: AnnouncementAudienceType
-      created_by: string | null
-    }>(
-      `SELECT id, title, category, audience_type, created_by
-       FROM announcements
-       WHERE is_important = true
-         AND notified_at IS NULL
-         AND publish_at <= now()
-       ORDER BY publish_at ASC
-       FOR UPDATE SKIP LOCKED`
-    )
-
-    for (const row of dueRes.rows) {
-      await client.query(`UPDATE announcements SET notified_at = now() WHERE id = $1::uuid`, [
-        row.id
-      ])
-      const rows = await insertAnnouncementNotificationsInTx(client, row)
-      allNotifications.push(...rows)
-      deliveredCount += 1
-    }
-
-    await client.query('COMMIT')
-  } catch (err) {
-    await client.query('ROLLBACK').catch(() => {})
-    logError('announcements', 'deliverDueAnnouncements failed', err)
-    return { delivered_announcements: 0, notifications_created: 0 }
-  } finally {
-    client.release()
-    isDeliveringDue = false
-  }
-
-  if (allNotifications.length > 0) {
-    await emitAfterCommit(allNotifications)
-  }
-  if (deliveredCount > 0) {
-    logInfo('announcements', `Delivered ${deliveredCount} due announcement(s)`)
-  }
+  const row = res.rows[0]
+  const ttl = getAnnouncementSignedUrlTtlSeconds()
+  const url = await getAnnouncementStorage().createSignedUrl(row.storage_path, ttl, row.file_name)
   return {
-    delivered_announcements: deliveredCount,
-    notifications_created: allNotifications.length
-  }
-}
-
-export function startAnnouncementScheduler(intervalMs = 60_000): () => void {
-  const runSafe = (): void => {
-    void deliverDueAnnouncements().catch((err) => {
-      logError('announcements', 'Announcement scheduler tick failed', err)
-    })
-  }
-  runSafe()
-  const timer = setInterval(runSafe, intervalMs)
-  timer.unref?.()
-  return () => {
-    clearInterval(timer)
+    url,
+    expires_in_seconds: ttl,
+    file_name: row.file_name,
+    content_type: row.content_type,
+    size_bytes: Number(row.size_bytes)
   }
 }
