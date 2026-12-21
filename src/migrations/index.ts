@@ -751,6 +751,73 @@ export const MIGRATIONS: Migration[] = [
         END IF;
       END $$;
     `
+  },
+  {
+    version: 20,
+    name: 'company_announcements',
+    sql: `
+      CREATE TABLE IF NOT EXISTS announcements (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        title TEXT NOT NULL,
+        body TEXT NOT NULL,
+        category TEXT NOT NULL CHECK (category IN ('general', 'policy', 'event', 'hr', 'achievement', 'maintenance')),
+        is_pinned BOOLEAN NOT NULL DEFAULT false,
+        is_important BOOLEAN NOT NULL DEFAULT false,
+        audience_type TEXT NOT NULL CHECK (audience_type IN ('everyone', 'my_team', 'selected')),
+        publish_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+        notified_at TIMESTAMPTZ NULL,
+        created_by UUID NULL REFERENCES users(id) ON DELETE SET NULL,
+        updated_by UUID NULL REFERENCES users(id) ON DELETE SET NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+      );
+
+      CREATE TABLE IF NOT EXISTS announcement_audience_users (
+        announcement_id UUID NOT NULL REFERENCES announcements(id) ON DELETE CASCADE,
+        user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        PRIMARY KEY (announcement_id, user_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS announcement_reads (
+        announcement_id UUID NOT NULL REFERENCES announcements(id) ON DELETE CASCADE,
+        user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        read_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+        PRIMARY KEY (announcement_id, user_id)
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_announcements_publish_at
+        ON announcements(publish_at DESC);
+
+      CREATE INDEX IF NOT EXISTS idx_announcements_created_by
+        ON announcements(created_by);
+
+      CREATE INDEX IF NOT EXISTS idx_announcements_due_important
+        ON announcements(publish_at)
+        WHERE notified_at IS NULL AND is_important = true;
+
+      CREATE INDEX IF NOT EXISTS idx_announcement_reads_user_id
+        ON announcement_reads(user_id);
+
+      CREATE INDEX IF NOT EXISTS idx_announcement_audience_users_user_id
+        ON announcement_audience_users(user_id);
+
+      ALTER TABLE announcements ENABLE ROW LEVEL SECURITY;
+      ALTER TABLE announcement_audience_users ENABLE ROW LEVEL SECURITY;
+      ALTER TABLE announcement_reads ENABLE ROW LEVEL SECURITY;
+
+      DO $$ BEGIN
+        IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon') THEN
+          REVOKE ALL ON TABLE announcements FROM anon;
+          REVOKE ALL ON TABLE announcement_audience_users FROM anon;
+          REVOKE ALL ON TABLE announcement_reads FROM anon;
+        END IF;
+        IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticated') THEN
+          REVOKE ALL ON TABLE announcements FROM authenticated;
+          REVOKE ALL ON TABLE announcement_audience_users FROM authenticated;
+          REVOKE ALL ON TABLE announcement_reads FROM authenticated;
+        END IF;
+      END $$;
+    `
   }
 ]
 

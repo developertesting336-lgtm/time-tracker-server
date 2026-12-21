@@ -12,7 +12,8 @@ const suites =
     : [
         'test/leaveServiceUnit.test.ts',
         'test/attendanceLeaveIntegration.test.ts',
-        'test/notificationIntegration.test.ts'
+        'test/notificationIntegration.test.ts',
+        'test/announcementIntegration.test.ts'
       ]
 
 let pgInstance = null
