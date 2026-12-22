@@ -946,6 +946,14 @@ export const MIGRATIONS: Migration[] = [
         END IF;
       END $$;
     `
+  },
+  {
+    version: 25,
+    name: 'screenshots_nullable_entry_id',
+    sql: `
+      ALTER TABLE screenshots
+        ALTER COLUMN entry_id DROP NOT NULL;
+    `
   }
 ]
 

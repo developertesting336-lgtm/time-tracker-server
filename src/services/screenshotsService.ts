@@ -100,7 +100,7 @@ export async function upsertAdminScreenshotSettings(params: {
 
 export interface ScreenshotRecord {
   id: string
-  entry_id: string
+  entry_id: string | null
   user_id: string
   captured_at: Date
   storage_path: string
@@ -148,7 +148,7 @@ export type InsertScreenshotWithCapResult =
 
 export async function insertScreenshotWithCapAndUpload(params: {
   id: string
-  entryId: string
+  entryId: string | null
   userId: string
   capturedAt: Date
   storagePath: string

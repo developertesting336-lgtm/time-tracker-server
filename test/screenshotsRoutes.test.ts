@@ -677,4 +677,43 @@ describe('automatic screenshot routes workflow', () => {
     expect(deletedRes.status).toBe(409)
     expect(deletedRes.body.error).toBe('entry_not_open')
   })
+
+  it('allows manual screenshot upload with request_id and no entry_id, while still requiring entry_id for automatic uploads', async () => {
+    const reqRes = await request(app)
+      .post('/api/screenshots/requests')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ user_id: EMP_ID })
+    expect(reqRes.status).toBe(201)
+    const reqId = reqRes.body.request.id
+
+    const nowIso = new Date().toISOString()
+
+    // Automatic upload without entry_id or request_id -> 400
+    const autoNoEntry = await request(app)
+      .post(`/api/screenshots/33333333-3333-4333-8333-000000000001?captured_at=${encodeURIComponent(nowIso)}`)
+      .set('Authorization', `Bearer ${empToken}`)
+      .set('Content-Type', 'image/jpeg')
+      .send(VALID_JPEG)
+    expect(autoNoEntry.status).toBe(400)
+    expect(autoNoEntry.body.error).toBe('Valid entry_id is required')
+
+    // Manual upload with request_id and future captured_at (>10m) -> 400
+    const futureIso = new Date(Date.now() + 11 * 60_000).toISOString()
+    const manualFuture = await request(app)
+      .post(`/api/screenshots/33333333-3333-4333-8333-000000000002?request_id=${reqId}&captured_at=${encodeURIComponent(futureIso)}`)
+      .set('Authorization', `Bearer ${empToken}`)
+      .set('Content-Type', 'image/jpeg')
+      .send(VALID_JPEG)
+    expect(manualFuture.status).toBe(400)
+    expect(manualFuture.body.error).toBe('invalid_captured_at')
+
+    // Manual upload with request_id and no entry_id -> 201 with entry_id: null
+    const manualOk = await request(app)
+      .post(`/api/screenshots/33333333-3333-4333-8333-000000000003?request_id=${reqId}&captured_at=${encodeURIComponent(nowIso)}`)
+      .set('Authorization', `Bearer ${empToken}`)
+      .set('Content-Type', 'image/jpeg')
+      .send(VALID_JPEG)
+    expect(manualOk.status).toBe(201)
+    expect(manualOk.body.screenshot.entry_id).toBeNull()
+  })
 })

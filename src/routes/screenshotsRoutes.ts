@@ -462,34 +462,7 @@ screenshotsRouter.post(
         return
       }
 
-      // 4. Validate metadata (entry_id, captured_at, width, height)
-      const rawEntryId = readMetaParam(req, 'entry_id', 'x-entry-id')
-      const entryIdResult = UuidSchema.safeParse(rawEntryId)
-      if (!entryIdResult.success) {
-        res.status(400).json({ error: 'Valid entry_id is required' })
-        return
-      }
-      const entryId = entryIdResult.data
-
-      const rawCapturedAt = readMetaParam(req, 'captured_at', 'x-captured-at')
-      const capturedAt = rawCapturedAt ? new Date(rawCapturedAt) : new Date(NaN)
-      if (Number.isNaN(capturedAt.getTime())) {
-        res.status(400).json({ error: 'Valid ISO captured_at is required' })
-        return
-      }
-
-      const rawWidth = readMetaParam(req, 'width', 'x-width')
-      const rawHeight = readMetaParam(req, 'height', 'x-height')
-      const width = rawWidth !== undefined ? parseInt(rawWidth, 10) : null
-      const height = rawHeight !== undefined ? parseInt(rawHeight, 10) : null
-      if (
-        (width !== null && (!Number.isInteger(width) || width <= 0)) ||
-        (height !== null && (!Number.isInteger(height) || height <= 0))
-      ) {
-        res.status(400).json({ error: 'width and height must be positive integers' })
-        return
-      }
-
+      // 4. Validate metadata (entry_id, captured_at, width, height, request_id)
       const rawRequestId = readMetaParam(req, 'request_id', 'x-request-id')
       let requestId: string | null = null
       if (rawRequestId !== undefined) {
@@ -510,55 +483,102 @@ screenshotsRouter.post(
         requestId = reqIdResult.data
       }
 
+      const rawEntryId = readMetaParam(req, 'entry_id', 'x-entry-id')
+      let entryId: string | null = null
+      if (rawEntryId !== undefined) {
+        const entryIdResult = UuidSchema.safeParse(rawEntryId)
+        if (!entryIdResult.success) {
+          res.status(400).json({ error: 'Valid entry_id is required' })
+          return
+        }
+        entryId = entryIdResult.data
+      } else if (!requestId) {
+        res.status(400).json({ error: 'Valid entry_id is required' })
+        return
+      }
+
+      const rawCapturedAt = readMetaParam(req, 'captured_at', 'x-captured-at')
+      const capturedAt = rawCapturedAt ? new Date(rawCapturedAt) : new Date(NaN)
+      if (Number.isNaN(capturedAt.getTime())) {
+        res.status(400).json({ error: 'Valid ISO captured_at is required' })
+        return
+      }
+
+      const rawWidth = readMetaParam(req, 'width', 'x-width')
+      const rawHeight = readMetaParam(req, 'height', 'x-height')
+      const width = rawWidth !== undefined ? parseInt(rawWidth, 10) : null
+      const height = rawHeight !== undefined ? parseInt(rawHeight, 10) : null
+      if (
+        (width !== null && (!Number.isInteger(width) || width <= 0)) ||
+        (height !== null && (!Number.isInteger(height) || height <= 0))
+      ) {
+        res.status(400).json({ error: 'width and height must be positive integers' })
+        return
+      }
+
       // 5. Validate parent entry ownership, open status, and captured_at window
-      const entry = await getTimeEntryForScreenshot(entryId)
-      if (!entry) {
-        res.status(404).json({ error: 'Time entry not found' })
-        return
-      }
-      if (entry.user_id !== req.user.id) {
-        res.status(403).json({ error: 'Time entry belongs to another user' })
-        return
-      }
       const serverNow = Date.now()
       const capMs = capturedAt.getTime()
-      const lower = new Date(entry.started_at).getTime()
       const TEN_MIN_MS = 10 * 60_000
-      const isOpenEntry = entry.status === 'running' || entry.status === 'paused'
-      const isExcludedStatus =
-        entry.status === 'deleted' || entry.status === 'cancelled' || entry.status === 'canceled'
+      let effectiveCapturedAt = capturedAt
 
-      let upperBound = serverNow
-      if (!isOpenEntry) {
-        const endedMs = entry.ended_at ? new Date(entry.ended_at).getTime() : Number.NaN
-        if (
-          isExcludedStatus ||
-          !Number.isFinite(lower) ||
-          !Number.isFinite(endedMs) ||
-          endedMs < lower ||
-          capMs < lower - TEN_MIN_MS ||
-          capMs > endedMs + TEN_MIN_MS
-        ) {
-          res.status(409).json({
-            error: 'entry_not_open',
-            message: 'Screenshots can only be uploaded for open entries or within a finalized entry window'
+      if (entryId !== null) {
+        const entry = await getTimeEntryForScreenshot(entryId)
+        if (!entry) {
+          res.status(404).json({ error: 'Time entry not found' })
+          return
+        }
+        if (entry.user_id !== req.user.id) {
+          res.status(403).json({ error: 'Time entry belongs to another user' })
+          return
+        }
+        const lower = new Date(entry.started_at).getTime()
+        const isOpenEntry = entry.status === 'running' || entry.status === 'paused'
+        const isExcludedStatus =
+          entry.status === 'deleted' || entry.status === 'cancelled' || entry.status === 'canceled'
+
+        let upperBound = serverNow
+        if (!isOpenEntry) {
+          const endedMs = entry.ended_at ? new Date(entry.ended_at).getTime() : Number.NaN
+          if (
+            isExcludedStatus ||
+            !Number.isFinite(lower) ||
+            !Number.isFinite(endedMs) ||
+            endedMs < lower ||
+            capMs < lower - TEN_MIN_MS ||
+            capMs > endedMs + TEN_MIN_MS
+          ) {
+            res.status(409).json({
+              error: 'entry_not_open',
+              message: 'Screenshots can only be uploaded for open entries or within a finalized entry window'
+            })
+            return
+          }
+          upperBound = Math.min(endedMs, serverNow)
+        }
+
+        if (capMs > serverNow + TEN_MIN_MS || capMs < lower - TEN_MIN_MS) {
+          res.status(400).json({
+            error: 'invalid_captured_at',
+            message: 'captured_at must be within the active entry window and not in the future'
           })
           return
         }
-        upperBound = Math.min(endedMs, serverNow)
+
+        const effectiveMs = Math.min(Math.max(capMs, lower), upperBound)
+        effectiveCapturedAt = effectiveMs === capMs ? capturedAt : new Date(effectiveMs)
+      } else {
+        if (capMs > serverNow + TEN_MIN_MS) {
+          res.status(400).json({
+            error: 'invalid_captured_at',
+            message: 'captured_at must not be in the future'
+          })
+          return
+        }
+        effectiveCapturedAt = capMs > serverNow ? new Date(serverNow) : capturedAt
       }
 
-      if (capMs > serverNow + TEN_MIN_MS || capMs < lower - TEN_MIN_MS) {
-        res.status(400).json({
-          error: 'invalid_captured_at',
-          message: 'captured_at must be within the active entry window and not in the future'
-        })
-        return
-      }
-
-      const effectiveMs = Math.min(Math.max(capMs, lower), upperBound)
-      const effectiveCapturedAt = effectiveMs === capMs ? capturedAt : new Date(effectiveMs)
-      if (effectiveMs !== capMs) {
+      if (effectiveCapturedAt.getTime() !== capMs) {
         console.log(
           `[screenshotsRoutes] Clamped captured_at: original=${capturedAt.toISOString()} clamped=${effectiveCapturedAt.toISOString()} skewMs=${capMs - serverNow}`
         )

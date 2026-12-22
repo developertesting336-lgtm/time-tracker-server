@@ -712,6 +712,8 @@ export const CreateMeetingSchema = z
       .max(2000, 'Description max 2000 characters')
       .optional()
       .default(''),
+    meet_link_mode: z.enum(['auto', 'manual']).default('auto'),
+    meet_url: MeetUrlSchema.optional(),
     start_at: z.string().datetime({ offset: true, message: 'Invalid start_at ISO timestamp' }),
     end_at: z.string().datetime({ offset: true, message: 'Invalid end_at ISO timestamp' }),
     audience_type: MeetingAudienceTypeSchema.default('all'),
@@ -722,6 +724,20 @@ export const CreateMeetingSchema = z
   })
   .strict()
   .superRefine((val, ctx) => {
+    if (val.meet_link_mode === 'manual' && !val.meet_url) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'Meet URL is required when entering manually',
+        path: ['meet_url']
+      })
+    }
+    if (val.meet_link_mode === 'auto' && val.meet_url !== undefined) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'meet_url cannot be provided when generating automatically',
+        path: ['meet_url']
+      })
+    }
     if (val.audience_type === 'users') {
       if (!val.selected_user_ids || val.selected_user_ids.length === 0) {
         ctx.addIssue({
@@ -737,6 +753,8 @@ export const UpdateMeetingSchema = z
   .object({
     title: z.string().trim().min(1, 'Title is required').max(150, 'Title max 150 characters').optional(),
     description: z.string().trim().max(2000, 'Description max 2000 characters').optional(),
+    meet_link_mode: z.enum(['keep', 'auto', 'manual']).default('keep'),
+    meet_url: MeetUrlSchema.optional(),
     start_at: z
       .string()
       .datetime({ offset: true, message: 'Invalid start_at ISO timestamp' })
@@ -747,6 +765,22 @@ export const UpdateMeetingSchema = z
       .optional()
   })
   .strict()
+  .superRefine((val, ctx) => {
+    if (val.meet_link_mode === 'manual' && !val.meet_url) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'Meet URL is required when entering manually',
+        path: ['meet_url']
+      })
+    }
+    if (val.meet_link_mode !== 'manual' && val.meet_url !== undefined) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'meet_url can only be provided when meet_link_mode is manual',
+        path: ['meet_url']
+      })
+    }
+  })
 
 export const MeetingListQuerySchema = z.object({
   tab: z.enum(['upcoming', 'past']).default('upcoming'),

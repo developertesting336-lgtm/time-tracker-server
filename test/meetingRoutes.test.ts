@@ -555,4 +555,157 @@ describe('meetingRoutes', () => {
       })
     )
   })
+
+  it('supports manual Meet link on create/edit without calling Google, and auto-regenerates on edit', async () => {
+    currentAuthUser = {
+      id: ADMIN_A,
+      email: 'a@example.com',
+      name: 'Admin A',
+      role: 'admin',
+      scope_mode: 'all',
+      is_active: true
+    }
+
+    // 1. Manual without meet_url or with bad meet_url -> 400, no Google call
+    expect(
+      (
+        await request(app).post('/api/meetings').send({
+          title: 'Manual Missing URL',
+          meet_link_mode: 'manual',
+          start_at: FUTURE_START,
+          end_at: FUTURE_END,
+          audience_type: 'all'
+        })
+      ).status
+    ).toBe(400)
+    expect(
+      (
+        await request(app).post('/api/meetings').send({
+          title: 'Manual Bad URL',
+          meet_link_mode: 'manual',
+          meet_url: 'https://evil.com/abc-defg-hij',
+          start_at: FUTURE_START,
+          end_at: FUTURE_END,
+          audience_type: 'all'
+        })
+      ).status
+    ).toBe(400)
+    expect(mockCreateMeetLink).not.toHaveBeenCalled()
+
+    // 2. Manual create with valid Meet URL -> saves pasted link, never calls createMeetLink
+    let insertedUrl = ''
+    mockQuery.mockImplementation(async (sql: string) => {
+      if (sql.includes('SELECT now()')) return { rows: [{ now_iso: new Date().toISOString() }] }
+      if (sql.includes('FROM meetings m') && sql.includes('WHERE m.id = $1::uuid')) {
+        return {
+          rows: [
+            {
+              id: MEETING_ID,
+              title: 'Manual Sync',
+              description: '',
+              meet_url: insertedUrl,
+              start_at: FUTURE_START,
+              end_at: FUTURE_END,
+              audience_type: 'all',
+              status: 'scheduled',
+              created_by: ADMIN_A,
+              organizer_name: 'Admin A',
+              can_join: false,
+              created_at: FUTURE_START,
+              updated_at: FUTURE_START,
+              server_now: new Date().toISOString()
+            }
+          ]
+        }
+      }
+      return { rows: [] }
+    })
+    mockClientQuery.mockImplementation(async (sql: string, params?: unknown[]) => {
+      if (sql.includes('SELECT now()')) return { rows: [{ now_iso: new Date().toISOString() }] }
+      if (sql.includes('FROM users') && sql.includes('is_active = true')) {
+        return { rows: [{ id: USER_2 }] }
+      }
+      if (sql.includes('INSERT INTO meetings')) {
+        insertedUrl = String(params?.[3] ?? '')
+        return { rows: [] }
+      }
+      return { rows: [] }
+    })
+
+    const manualCreateRes = await request(app).post('/api/meetings').send({
+      title: 'Manual Sync',
+      meet_link_mode: 'manual',
+      meet_url: 'https://meet.google.com/xyz-abcd-efg',
+      start_at: FUTURE_START,
+      end_at: FUTURE_END,
+      audience_type: 'all'
+    })
+    expect(manualCreateRes.status).toBe(201)
+    expect(insertedUrl).toBe('https://meet.google.com/xyz-abcd-efg')
+    expect(mockCreateMeetLink).not.toHaveBeenCalled()
+
+    // 3. Edit with meet_link_mode: 'auto' -> calls createMeetLink and updates meet_url
+    let updatedUrl = ''
+    mockQuery.mockImplementation(async (sql: string) => {
+      if (sql.includes('SELECT status, created_by FROM meetings')) {
+        return { rows: [{ status: 'scheduled', created_by: ADMIN_A }] }
+      }
+      if (sql.includes('FROM meetings m') && sql.includes('WHERE m.id = $1::uuid')) {
+        return {
+          rows: [
+            {
+              id: MEETING_ID,
+              title: 'Manual Sync',
+              description: '',
+              meet_url: updatedUrl,
+              start_at: FUTURE_START,
+              end_at: FUTURE_END,
+              audience_type: 'all',
+              status: 'scheduled',
+              created_by: ADMIN_A,
+              organizer_name: 'Admin A',
+              can_join: false,
+              created_at: FUTURE_START,
+              updated_at: FUTURE_START,
+              server_now: new Date().toISOString()
+            }
+          ]
+        }
+      }
+      return { rows: [] }
+    })
+    mockClientQuery.mockImplementation(async (sql: string, params?: unknown[]) => {
+      if (sql.includes('SELECT now()')) return { rows: [{ now_iso: new Date().toISOString() }] }
+      if (sql.includes('FROM meetings') && sql.includes('FOR UPDATE')) {
+        return {
+          rows: [
+            {
+              id: MEETING_ID,
+              title: 'Manual Sync',
+              description: '',
+              meet_url: 'https://meet.google.com/xyz-abcd-efg',
+              start_at: FUTURE_START,
+              end_at: FUTURE_END,
+              audience_type: 'all',
+              status: 'scheduled',
+              created_by: ADMIN_A
+            }
+          ]
+        }
+      }
+      if (sql.includes('UPDATE meetings')) {
+        updatedUrl = String(params?.[3] ?? '')
+        return { rows: [] }
+      }
+      return { rows: [] }
+    })
+    mockCreateMeetLink.mockResolvedValueOnce('https://meet.google.com/new-auto-lnk')
+
+    const regenRes = await request(app).patch(`/api/meetings/${MEETING_ID}`).send({
+      meet_link_mode: 'auto'
+    })
+    expect(regenRes.status).toBe(200)
+    expect(mockCreateMeetLink).toHaveBeenCalledTimes(1)
+    expect(updatedUrl).toBe('https://meet.google.com/new-auto-lnk')
+  })
 })

@@ -4,7 +4,7 @@
 import crypto from 'node:crypto'
 import type pg from 'pg'
 import { getPool } from '../db.js'
-import type { MeetingAudienceType, UserRole } from '../types.js'
+import { isValidMeetUrl, type MeetingAudienceType, type UserRole } from '../types.js'
 import { recordAuditLog } from './auditService.js'
 import { createMeetLink } from './meetService.js'
 import {
@@ -374,6 +374,8 @@ export async function createMeeting(input: {
   actorRole: UserRole
   title: string
   description: string
+  meet_link_mode?: 'auto' | 'manual'
+  meet_url?: string
   start_at: string
   end_at: string
   audience_type?: MeetingAudienceType
@@ -429,15 +431,28 @@ export async function createMeeting(input: {
     preClient.release()
   }
 
+  const meetLinkMode = input.meet_link_mode ?? 'auto'
+  if (meetLinkMode === 'manual') {
+    if (!input.meet_url || !isValidMeetUrl(input.meet_url)) {
+      throw new MeetingServiceError(400, 'Meet URL must be https://meet.google.com/xxx-xxxx-xxx')
+    }
+  } else if (input.meet_url !== undefined) {
+    throw new MeetingServiceError(400, 'meet_url cannot be provided when generating automatically')
+  }
+
   let generatedMeetUrl: string
-  try {
-    generatedMeetUrl = await createMeetLink()
-  } catch (err) {
-    console.error(
-      '[meetingService] Failed to create Google Meet link:',
-      err instanceof Error ? err.message : String(err)
-    )
-    throw new MeetingServiceError(502, 'Could not generate Google Meet link. Please try again.')
+  if (meetLinkMode === 'manual') {
+    generatedMeetUrl = input.meet_url!.trim()
+  } else {
+    try {
+      generatedMeetUrl = await createMeetLink()
+    } catch (err) {
+      console.error(
+        '[meetingService] Failed to create Google Meet link:',
+        err instanceof Error ? err.message : String(err)
+      )
+      throw new MeetingServiceError(502, 'Could not generate Google Meet link. Please try again.')
+    }
   }
 
   const client = await pool.connect()
@@ -543,6 +558,8 @@ export async function updateMeeting(input: {
   actorRole: UserRole
   title?: string
   description?: string
+  meet_link_mode?: 'keep' | 'auto' | 'manual'
+  meet_url?: string
   start_at?: string
   end_at?: string
 }): Promise<{ meeting: ManagedMeetingDetail; server_now: string }> {
@@ -550,7 +567,42 @@ export async function updateMeeting(input: {
     throw new MeetingServiceError(403, 'Forbidden')
   }
 
+  const meetLinkMode = input.meet_link_mode ?? 'keep'
+  if (meetLinkMode === 'manual') {
+    if (!input.meet_url || !isValidMeetUrl(input.meet_url)) {
+      throw new MeetingServiceError(400, 'Meet URL must be https://meet.google.com/xxx-xxxx-xxx')
+    }
+  } else if (input.meet_url !== undefined) {
+    throw new MeetingServiceError(400, 'meet_url can only be provided when meet_link_mode is manual')
+  }
+
   const pool = requirePgPool()
+  let regeneratedMeetUrl: string | null = null
+  if (meetLinkMode === 'auto') {
+    const preCheck = await pool.query<{ status: MeetingStatus; created_by: string }>(
+      `SELECT status, created_by FROM meetings WHERE id = $1::uuid`,
+      [input.meetingId]
+    )
+    if (preCheck.rows.length === 0) {
+      throw new MeetingServiceError(404, 'Meeting not found')
+    }
+    if (input.actorRole === 'admin' && preCheck.rows[0].created_by !== input.actorId) {
+      throw new MeetingServiceError(403, 'Forbidden')
+    }
+    if (preCheck.rows[0].status === 'cancelled') {
+      throw new MeetingServiceError(400, 'Cancelled meetings cannot be edited')
+    }
+    try {
+      regeneratedMeetUrl = await createMeetLink()
+    } catch (err) {
+      console.error(
+        '[meetingService] Failed to create Google Meet link:',
+        err instanceof Error ? err.message : String(err)
+      )
+      throw new MeetingServiceError(502, 'Could not generate Google Meet link. Please try again.')
+    }
+  }
+
   const client = await pool.connect()
   let rescheduledNotifications: NotificationRow[] = []
 
@@ -614,16 +666,24 @@ export async function updateMeeting(input: {
       requireStartInFuture: startChanged
     })
 
+    const nextMeetUrl =
+      meetLinkMode === 'manual'
+        ? input.meet_url!.trim()
+        : meetLinkMode === 'auto'
+          ? regeneratedMeetUrl!
+          : existing.meet_url
+
     await client.query(
       `UPDATE meetings
        SET title = $2,
            description = $3,
-           start_at = $4::timestamptz,
-           end_at = $5::timestamptz,
-           updated_by = $6::uuid,
+           meet_url = $4,
+           start_at = $5::timestamptz,
+           end_at = $6::timestamptz,
+           updated_by = $7::uuid,
            updated_at = now()
        WHERE id = $1::uuid`,
-      [input.meetingId, nextTitle, nextDescription, nextStart, nextEnd, input.actorId]
+      [input.meetingId, nextTitle, nextDescription, nextMeetUrl, nextStart, nextEnd, input.actorId]
     )
 
     if (startChanged || endChanged) {

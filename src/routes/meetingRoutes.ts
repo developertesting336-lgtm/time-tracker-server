@@ -140,6 +140,8 @@ meetingRouter.post(
         actorRole: req.user!.role,
         title: parsed.data.title,
         description: parsed.data.description,
+        meet_link_mode: parsed.data.meet_link_mode,
+        meet_url: parsed.data.meet_url,
         start_at: parsed.data.start_at,
         end_at: parsed.data.end_at,
         audience_type: parsed.data.audience_type,
@@ -250,6 +252,8 @@ meetingRouter.patch(
           actorRole: req.user!.role,
           title: parsed.data.title,
           description: parsed.data.description,
+          meet_link_mode: parsed.data.meet_link_mode,
+          meet_url: parsed.data.meet_url,
           start_at: parsed.data.start_at,
           end_at: parsed.data.end_at
         })
