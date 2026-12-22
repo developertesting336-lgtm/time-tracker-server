@@ -472,6 +472,68 @@ describePg('Notifications real-Postgres & Socket.IO integration', () => {
     }
   })
 
+  it('search: matches title/message case-insensitively, escapes %_\\, isolates own rows, keeps unread count intact, and binds cursor to search', async () => {
+    const fx = await setupUsersFixture()
+    try {
+      const { getUnreadCount, listNotifications } = await import(
+        '../src/services/notificationService.js'
+      )
+
+      await pool.query(
+        `INSERT INTO notifications (user_id, type, title, message, created_at)
+         VALUES
+           ($1, 'custom_message', '100% Bonus_Plan', 'Details in portal', '2026-12-20 10:00:01+00'::timestamptz),
+           ($1, 'custom_message', 'Regular Sync', 'Review 100% Bonus_Plan notes', '2026-12-20 10:00:02+00'::timestamptz),
+           ($1, 'custom_message', 'Other Notice', 'Unrelated 1000 BonusXPlan', '2026-12-20 10:00:03+00'::timestamptz),
+           ($2, 'custom_message', '100% Bonus_Plan', 'For outUser only', '2026-12-20 10:00:04+00'::timestamptz)`,
+        [fx.inUserId, fx.outUserId]
+      )
+
+      // Unread count is NOT affected by search
+      expect((await getUnreadCount(fx.inUserId)).unread_count).toBe(3)
+
+      // Wildcard escaping: '100% Bonus_Plan' must NOT match '1000 BonusXPlan'
+      const page1 = await listNotifications({
+        userId: fx.inUserId,
+        limit: 1,
+        search: '  100% bonus_plan  '
+      })
+      expect(page1.items).toHaveLength(1)
+      expect(page1.items[0].title).toBe('Regular Sync')
+      expect(page1.next_cursor).toBeTruthy()
+
+      // Cursor works for same search
+      const page2 = await listNotifications({
+        userId: fx.inUserId,
+        limit: 1,
+        cursor: page1.next_cursor!,
+        search: '100% bonus_plan'
+      })
+      expect(page2.items).toHaveLength(1)
+      expect(page2.items[0].title).toBe('100% Bonus_Plan')
+      expect(page2.next_cursor).toBeNull()
+
+      // Cursor from one search MUST NOT be reused for another search or empty search
+      await expect(
+        listNotifications({
+          userId: fx.inUserId,
+          limit: 1,
+          cursor: page1.next_cursor!,
+          search: 'Different'
+        })
+      ).rejects.toMatchObject({ status: 400 })
+      await expect(
+        listNotifications({
+          userId: fx.inUserId,
+          limit: 1,
+          cursor: page1.next_cursor!
+        })
+      ).rejects.toMatchObject({ status: 400 })
+    } finally {
+      await fx.cleanup()
+    }
+  })
+
   it('sender pre-read copy: inserts one read row for sender, keeps unread_count unchanged, creates single row when sender is in userIds, and emits no socket event to sender', async () => {
     const fx = await setupUsersFixture()
     const { createApp } = await import('../src/app.js')

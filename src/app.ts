@@ -15,6 +15,7 @@ import { attendanceRouter } from './routes/attendanceRoutes.js'
 import { analyticsRouter } from './routes/analyticsRoutes.js'
 import { aiRouter } from './routes/aiRoutes.js'
 import { leaveRouter } from './routes/leaveRoutes.js'
+import { meetingRouter } from './routes/meetingRoutes.js'
 import { notificationRouter } from './routes/notificationRoutes.js'
 import { announcementRouter } from './routes/announcementRoutes.js'
 import { usersRouter } from './routes/usersRoutes.js'
@@ -77,6 +78,7 @@ export function createApp(): Express {
   app.use('/api', leaveRouter)
   app.use('/api', notificationRouter)
   app.use('/api', announcementRouter)
+  app.use('/api', meetingRouter)
   app.use('/api', tasksRouter)
   app.use('/api', usersRouter)
   if (isSuperAdminEnabled()) {

@@ -548,7 +548,7 @@ export interface RefreshTokenRecord {
   created_at: Date
 }
 
-export const NOTIFICATION_LINKS = ['leave', 'holidays', 'notifications', 'announcements'] as const
+export const NOTIFICATION_LINKS = ['leave', 'holidays', 'notifications', 'announcements', 'meetings'] as const
 export const NotificationLinkSchema = z.enum(NOTIFICATION_LINKS)
 export type NotificationLink = z.infer<typeof NotificationLinkSchema>
 
@@ -597,7 +597,13 @@ export const AnnouncementListQuerySchema = z.object({
   unreadOnly: z
     .enum(['true', 'false'])
     .optional()
-    .transform((v) => v === 'true')
+    .transform((v) => v === 'true'),
+  search: z
+    .string()
+    .trim()
+    .max(100, 'Search max 100 characters')
+    .optional()
+    .transform((v) => (v && v.length > 0 ? v : undefined))
 })
 
 export const AnnouncementManageQuerySchema = z.object({
@@ -640,13 +646,118 @@ export const NotificationListQuerySchema = z.object({
   unread_only: z
     .enum(['true', 'false'])
     .optional()
-    .transform((v) => v === 'true')
+    .transform((v) => v === 'true'),
+  search: z
+    .string()
+    .trim()
+    .max(100, 'Search max 100 characters')
+    .optional()
+    .transform((v) => (v && v.length > 0 ? v : undefined))
 })
 
 export const NotificationRecipientsQuerySchema = z.object({
   search: z.string().trim().max(100).optional(),
   limit: z.coerce.number().int().min(1).max(50).default(20),
   cursor: z.string().trim().min(1).max(300).optional()
+})
+
+const MEET_PATH_RE = /^\/[a-z]{3}-[a-z]{4}-[a-z]{3}$/
+
+export function isValidMeetUrl(raw: string): boolean {
+  const trimmed = raw.trim()
+  if (!trimmed.startsWith('https://meet.google.com/')) return false
+  let parsed: URL
+  try {
+    parsed = new URL(trimmed)
+  } catch {
+    return false
+  }
+  if (parsed.protocol !== 'https:') return false
+  if (parsed.hostname !== 'meet.google.com') return false
+  if (parsed.port !== '' || parsed.username !== '' || parsed.password !== '') return false
+  if (parsed.hash !== '') return false
+  if (!MEET_PATH_RE.test(parsed.pathname)) return false
+  if (parsed.search) {
+    const lowerSearch = parsed.search.toLowerCase()
+    if (
+      lowerSearch.includes('@') ||
+      lowerSearch.includes('%40') ||
+      lowerSearch.includes('://') ||
+      lowerSearch.includes('redirect') ||
+      lowerSearch.includes('url=') ||
+      lowerSearch.includes('next=')
+    ) {
+      return false
+    }
+  }
+  return true
+}
+
+export const MeetUrlSchema = z
+  .string()
+  .trim()
+  .max(500, 'Meet URL is too long')
+  .refine(isValidMeetUrl, 'Meet URL must be https://meet.google.com/xxx-xxxx-xxx')
+
+export const MEETING_AUDIENCE_TYPES = ['all', 'my_team', 'users'] as const
+export const MeetingAudienceTypeSchema = z.enum(MEETING_AUDIENCE_TYPES)
+export type MeetingAudienceType = z.infer<typeof MeetingAudienceTypeSchema>
+
+export const CreateMeetingSchema = z
+  .object({
+    title: z.string().trim().min(1, 'Title is required').max(150, 'Title max 150 characters'),
+    description: z
+      .string()
+      .trim()
+      .max(2000, 'Description max 2000 characters')
+      .optional()
+      .default(''),
+    start_at: z.string().datetime({ offset: true, message: 'Invalid start_at ISO timestamp' }),
+    end_at: z.string().datetime({ offset: true, message: 'Invalid end_at ISO timestamp' }),
+    audience_type: MeetingAudienceTypeSchema.default('all'),
+    selected_user_ids: z
+      .array(z.string().uuid('Invalid user ID'))
+      .max(500, 'Max 500 selected users')
+      .optional()
+  })
+  .strict()
+  .superRefine((val, ctx) => {
+    if (val.audience_type === 'users') {
+      if (!val.selected_user_ids || val.selected_user_ids.length === 0) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: 'selected_user_ids is required when audience_type is users',
+          path: ['selected_user_ids']
+        })
+      }
+    }
+  })
+
+export const UpdateMeetingSchema = z
+  .object({
+    title: z.string().trim().min(1, 'Title is required').max(150, 'Title max 150 characters').optional(),
+    description: z.string().trim().max(2000, 'Description max 2000 characters').optional(),
+    start_at: z
+      .string()
+      .datetime({ offset: true, message: 'Invalid start_at ISO timestamp' })
+      .optional(),
+    end_at: z
+      .string()
+      .datetime({ offset: true, message: 'Invalid end_at ISO timestamp' })
+      .optional()
+  })
+  .strict()
+
+export const MeetingListQuerySchema = z.object({
+  tab: z.enum(['upcoming', 'past']).default('upcoming'),
+  page: z.coerce.number().int().min(1).default(1),
+  pageSize: z.coerce.number().int().min(1).max(50).default(20),
+  search: z
+    .string()
+    .trim()
+    .max(100, 'Search max 100 characters')
+    .optional()
+    .transform((v) => (v && v.length > 0 ? v : undefined))
 })
 
 export interface DeviceRecord {

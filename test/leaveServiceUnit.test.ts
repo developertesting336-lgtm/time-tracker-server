@@ -100,7 +100,7 @@ describePg('leaveService real-Postgres concurrency', () => {
     const pool = new pg.Pool({ connectionString: baseUrl.toString() })
     try {
       const { runMigrations } = await import('../src/migrations/index.js')
-      const expectedVersions = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 14, 15, 16, 17, 18, 19, 20, 22, 23]
+      const expectedVersions = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 14, 15, 16, 17, 18, 19, 20, 22, 23, 24]
       const firstRun = await runMigrations(pool)
       expect(firstRun).toEqual(expectedVersions)
 

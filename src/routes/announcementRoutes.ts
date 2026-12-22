@@ -155,7 +155,8 @@ announcementRouter.get(
           viewerId: req.user!.id,
           page: parsed.data.page,
           pageSize: parsed.data.pageSize,
-          unreadOnly: parsed.data.unreadOnly
+          unreadOnly: parsed.data.unreadOnly,
+          search: parsed.data.search
         })
       )
     } catch (err) {

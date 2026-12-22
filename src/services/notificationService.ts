@@ -198,14 +198,25 @@ export async function listNotifications(input: {
   limit: number
   cursor?: string
   unreadOnly?: boolean
+  search?: string
 }): Promise<{ items: NotificationRow[]; next_cursor: string | null }> {
   const pool = requirePgPool()
+  const cleanSearch = input.search?.trim() ? input.search.trim().slice(0, 100) : ''
+  const searchPattern = cleanSearch
+    ? `%${escapeLikePattern(cleanSearch.toLowerCase())}%`
+    : null
+
   let cursorCreatedAt: string | null = null
   let cursorId: string | null = null
 
   if (input.cursor) {
-    const parsed = decodeCursor<{ created_at?: string; id?: string }>(input.cursor)
-    if (!parsed?.created_at || !parsed?.id || !UUID_RE.test(parsed.id)) {
+    const parsed = decodeCursor<{ created_at?: string; id?: string; search?: string }>(input.cursor)
+    if (
+      !parsed?.created_at ||
+      !parsed?.id ||
+      !UUID_RE.test(parsed.id) ||
+      (parsed.search ?? '') !== cleanSearch
+    ) {
       throw new NotificationServiceError(400, 'Invalid pagination cursor')
     }
     cursorCreatedAt = parsed.created_at
@@ -220,19 +231,33 @@ export async function listNotifications(input: {
      WHERE user_id = $1::uuid
        AND ($2::boolean = false OR read_at IS NULL)
        AND (
-         $3::timestamptz IS NULL
-         OR (created_at, id) < ($3::timestamptz, $4::uuid)
+         $3::text IS NULL
+         OR LOWER(title) LIKE $3 ESCAPE '\\'
+         OR LOWER(message) LIKE $3 ESCAPE '\\'
+       )
+       AND (
+         $4::timestamptz IS NULL
+         OR (created_at, id) < ($4::timestamptz, $5::uuid)
        )
      ORDER BY created_at DESC, id DESC
-     LIMIT $5`,
-    [input.userId, Boolean(input.unreadOnly), cursorCreatedAt, cursorId, limitPlusOne]
+     LIMIT $6`,
+    [
+      input.userId,
+      Boolean(input.unreadOnly),
+      searchPattern,
+      cursorCreatedAt,
+      cursorId,
+      limitPlusOne
+    ]
   )
 
   const hasMore = res.rows.length > input.limit
   const items = hasMore ? res.rows.slice(0, input.limit) : res.rows
   const last = items[items.length - 1]
   const nextCursor =
-    hasMore && last ? encodeCursor({ created_at: last.created_at, id: last.id }) : null
+    hasMore && last
+      ? encodeCursor({ created_at: last.created_at, id: last.id, search: cleanSearch })
+      : null
 
   return { items, next_cursor: nextCursor }
 }

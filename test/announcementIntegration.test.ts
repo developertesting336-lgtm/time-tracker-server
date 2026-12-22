@@ -377,4 +377,79 @@ describePg('Announcements real-Postgres integration (slim + attachments)', () =>
       await fx.cleanup()
     }
   })
+
+  it('search: matches title/body case-insensitively, escapes %_\\, enforces visibility, paginates with total, and keeps unread count intact', async () => {
+    const fx = await setupUsersFixture()
+    try {
+      const { createAnnouncement, getAnnouncementUnreadCount, listVisibleAnnouncements } =
+        await import('../src/services/announcementService.js')
+
+      await createAnnouncement({
+        actorId: fx.saId,
+        actorRole: 'super_admin',
+        title: '50%_Holiday Rule',
+        body: 'Visible to everyone',
+        audience_type: 'all'
+      })
+      await createAnnouncement({
+        actorId: fx.saId,
+        actorRole: 'super_admin',
+        title: 'Q4 Update',
+        body: 'See 50%_Holiday details inside',
+        audience_type: 'all'
+      })
+      await createAnnouncement({
+        actorId: fx.saId,
+        actorRole: 'super_admin',
+        title: '50XHoliday False Match',
+        body: 'Should not match escaped wildcards',
+        audience_type: 'all'
+      })
+      await createAnnouncement({
+        actorId: fx.adminAId,
+        actorRole: 'admin',
+        title: '50%_Holiday Team Secret',
+        body: 'Only for team',
+        audience_type: 'my_team'
+      })
+
+      const totalUnreadForOther = (await getAnnouncementUnreadCount(fx.otherUserId)).unread_count
+      expect(totalUnreadForOther).toBeGreaterThanOrEqual(3)
+
+      // otherUserId cannot see adminA's my_team announcement even when searching
+      const page1 = await listVisibleAnnouncements({
+        viewerId: fx.otherUserId,
+        page: 1,
+        pageSize: 1,
+        search: '  50%_holiday  '
+      })
+      expect(page1.total).toBe(2)
+      expect(page1.items).toHaveLength(1)
+      expect(page1.items[0].title).toBe('Q4 Update')
+
+      const page2 = await listVisibleAnnouncements({
+        viewerId: fx.otherUserId,
+        page: 2,
+        pageSize: 1,
+        search: '50%_holiday'
+      })
+      expect(page2.total).toBe(2)
+      expect(page2.items).toHaveLength(1)
+      expect(page2.items[0].title).toBe('50%_Holiday Rule')
+
+      // Team member sees all 3 matching announcements (2 all + 1 my_team)
+      const teamSearch = await listVisibleAnnouncements({
+        viewerId: fx.userId,
+        page: 1,
+        pageSize: 10,
+        search: '50%_holiday'
+      })
+      expect(teamSearch.total).toBe(3)
+      expect((await getAnnouncementUnreadCount(fx.otherUserId)).unread_count).toBe(
+        totalUnreadForOther
+      )
+    } finally {
+      await fx.cleanup()
+    }
+  })
 })

@@ -895,6 +895,57 @@ export const MIGRATIONS: Migration[] = [
         END IF;
       END $$;
     `
+  },
+  {
+    version: 24,
+    name: 'meetings',
+    sql: `
+      CREATE TABLE IF NOT EXISTS meetings (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        title TEXT NOT NULL,
+        description TEXT NOT NULL DEFAULT '',
+        meet_url TEXT NOT NULL,
+        start_at TIMESTAMPTZ NOT NULL,
+        end_at TIMESTAMPTZ NOT NULL,
+        audience_type TEXT NOT NULL CHECK (audience_type IN ('all', 'my_team', 'users')),
+        status TEXT NOT NULL DEFAULT 'scheduled' CHECK (status IN ('scheduled', 'cancelled')),
+        created_by UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        updated_by UUID NULL REFERENCES users(id) ON DELETE SET NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+        CHECK (end_at > start_at),
+        CHECK (end_at - start_at <= interval '12 hours')
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_meetings_start_at_id
+        ON meetings(start_at, id);
+
+      CREATE INDEX IF NOT EXISTS idx_meetings_created_by
+        ON meetings(created_by);
+
+      CREATE TABLE IF NOT EXISTS meeting_audience_users (
+        meeting_id UUID NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
+        user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        PRIMARY KEY (meeting_id, user_id)
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_meeting_audience_users_user_id
+        ON meeting_audience_users(user_id);
+
+      ALTER TABLE meetings ENABLE ROW LEVEL SECURITY;
+      ALTER TABLE meeting_audience_users ENABLE ROW LEVEL SECURITY;
+
+      DO $$ BEGIN
+        IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon') THEN
+          REVOKE ALL ON TABLE meetings FROM anon;
+          REVOKE ALL ON TABLE meeting_audience_users FROM anon;
+        END IF;
+        IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticated') THEN
+          REVOKE ALL ON TABLE meetings FROM authenticated;
+          REVOKE ALL ON TABLE meeting_audience_users FROM authenticated;
+        END IF;
+      END $$;
+    `
   }
 ]
 

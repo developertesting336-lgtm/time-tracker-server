@@ -302,4 +302,24 @@ describe('notificationRoutes', () => {
       expect(insertedType).toBe(dbType)
     }
   })
+
+  it('GET /api/notifications validates search (max 100, empty ignored) and passes escaped LIKE pattern', async () => {
+    expect(
+      (await request(app).get(`/api/notifications?search=${'a'.repeat(101)}`)).status
+    ).toBe(400)
+
+    let capturedParams: unknown[] = []
+    mockQuery.mockImplementation(async (_sql: string, params?: unknown[]) => {
+      capturedParams = params ?? []
+      return { rows: [] }
+    })
+
+    const res = await request(app).get('/api/notifications?search=%20100%25_test%5C%20')
+    expect(res.status).toBe(200)
+    expect(capturedParams[2]).toBe('%100\\%\\_test\\\\%')
+
+    const emptyRes = await request(app).get('/api/notifications?search=%20%20%20')
+    expect(emptyRes.status).toBe(200)
+    expect(capturedParams[2]).toBeNull()
+  })
 })

@@ -71,7 +71,8 @@ notificationRouter.get(
           userId: req.user!.id,
           limit: parsed.data.limit,
           cursor: parsed.data.cursor,
-          unreadOnly: parsed.data.unread_only
+          unreadOnly: parsed.data.unread_only,
+          search: parsed.data.search
         })
       )
     } catch (err) {

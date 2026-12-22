@@ -26,6 +26,7 @@ import {
   emitAfterCommit,
   resolveSendRecipients
 } from './notificationService.js'
+import { escapeLikePattern } from './scopeService.js'
 
 export class AnnouncementServiceError extends Error {
   status: number
@@ -231,6 +232,7 @@ export async function listVisibleAnnouncements(input: {
   page: number
   pageSize: number
   unreadOnly?: boolean
+  search?: string
 }): Promise<{
   items: VisibleAnnouncementListItem[]
   total: number
@@ -240,17 +242,23 @@ export async function listVisibleAnnouncements(input: {
   const pool = requirePgPool()
   const offset = (input.page - 1) * input.pageSize
   const vis = buildAnnouncementVisibilitySql('$1')
+  const cleanSearch = input.search?.trim() ? input.search.trim().slice(0, 100) : ''
+  const searchPattern = cleanSearch
+    ? `%${escapeLikePattern(cleanSearch.toLowerCase())}%`
+    : null
 
   const whereUnread = input.unreadOnly
     ? 'AND NOT EXISTS (SELECT 1 FROM announcement_reads r WHERE r.announcement_id = a.id AND r.user_id = $1::uuid)'
     : ''
+  const whereSearch = `AND ($2::text IS NULL OR LOWER(a.title) LIKE $2 ESCAPE '\\' OR LOWER(a.body) LIKE $2 ESCAPE '\\')`
 
   const countRes = await pool.query<{ total: number }>(
     `SELECT COUNT(*)::int AS total
      FROM announcements a
      WHERE ${vis}
-       ${whereUnread}`,
-    [input.viewerId]
+       ${whereUnread}
+       ${whereSearch}`,
+    [input.viewerId, searchPattern]
   )
   const total = Number(countRes.rows[0]?.total ?? 0)
 
@@ -271,9 +279,10 @@ export async function listVisibleAnnouncements(input: {
      LEFT JOIN users u ON u.id = a.created_by
      WHERE ${vis}
        ${whereUnread}
+       ${whereSearch}
      ORDER BY a.created_at DESC, a.id DESC
-     LIMIT $2 OFFSET $3`,
-    [input.viewerId, input.pageSize, offset]
+     LIMIT $3 OFFSET $4`,
+    [input.viewerId, searchPattern, input.pageSize, offset]
   )
 
   const attachmentsMap = await loadAttachmentsMap(
